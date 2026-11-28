@@ -1313,6 +1313,12 @@ class H(BaseHTTPRequestHandler):
         if not self._host_allowed(self.headers.get("Host", "")):
             return self._deny_host("srv.host_denied")
         p, _, q = self.path.partition("?")
+        # CSRF hardening for read routes: a form GET cannot carry an Origin, but fetch/XHR does,
+        # so a foreign Origin is rejected here too - otherwise the allow list alone would let a
+        # rebound name read data while Host matches it. No Origin stays ok (curl, plain navigation).
+        origin = self.headers.get("Origin")
+        if origin and (origin.split("://", 1)[-1] != self.headers.get("Host", "") or not self._host_allowed(origin)):
+            return self._deny_host("srv.foreign_origin")
         if p == "/login":
             return self._login_page()
         if p == "/logout":
