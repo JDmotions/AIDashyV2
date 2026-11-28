@@ -7,6 +7,10 @@ A configurable dashboard for multiple different AI models. For the start, Strata
 Telemetry for several LLM servers on the LAN: load, VRAM, power, throughput, recent requests and
 optional GPU-miner control. A single Python process without dependencies (standard library only).
 
+V2 adds what V1 could not do because collection only ran while a browser was open: a background
+sampler that writes history to SQLite, health states with reasons, transition alerts, and percentile
+metrics instead of moment values.
+
 <p align="center">
   <img src="docs/screenshot-desktop.png" alt="AIdashy – desktop view" width="78%">
   <img src="docs/screenshot-mobile.png" alt="AIdashy – mobile view" width="20%">
@@ -15,7 +19,7 @@ optional GPU-miner control. A single Python process without dependencies (standa
 ## Setting up a new system
 
 ```bash
-git clone https://github.com/JDmotions/AIdashy.git <DASHBOARD_DIR> && cd <DASHBOARD_DIR>
+git clone https://github.com/JDmotions/AIDashyV2.git <DASHBOARD_DIR> && cd <DASHBOARD_DIR>
 python3 server.py            # <DASHBOARD_DIR> = any folder you like; creates config.json from config.default.json, listens on :8095
 ```
 
@@ -94,6 +98,72 @@ systemctl --user daemon-reload && systemctl --user enable --now gpu-agent.servic
 
 The dashboard queries it automatically on port 9835 (`gpu_agent_port` in `config.json`).
 On Windows start `pythonw gpu-agent.py` at logon, e.g. with a scheduled task.
+
+## History and the background sampler
+
+V1 only collected data while a browser was open, so nothing survived a reload and no benchmark was
+possible. V2 collects on the `poll_s` interval in its own thread whether anyone is watching or not,
+and stores every sample in SQLite (`history.db`, next to `config.json`).
+
+- **Tables**: `samples` (one row per poll and metric) plus `rollups` per minute/hour/day. The narrow
+  shape is deliberate: a node reports only the metrics it actually has, so a wide table would need one
+  NULL column per metric and a migration for every new key.
+- **Retention** runs at write time (every `check_writes` writes), never as a cron: raw rows live 24 h,
+  rollups 30 d. Both are configurable in the `history` section of `config.json`.
+- **Range switch** `1h | 24h | 7d | 30d` over `GET /api/history?node=<id>&range=…`, at most 500 points
+  per node; the finest level that stays inside the cap is chosen automatically. An unknown range falls
+  back to 1h instead of erroring, so an old link keeps working.
+- **Cost control**: a host that fails `SKIP_AFTER` rounds in a row is not polled until the next
+  `rediscover_s` window. A round where it answers clears the counter. The cache is deliberately the
+  last known truth — the gate is a cost decision of the sampler round, not a property of the data.
+
+## Percentiles, context utilisation, throttle reasons
+
+Moment values are not usable for a latency claim, so V2 computes them from stored samples:
+
+- **TTFT p95** per node over the selected range, nearest rank, standard library only. It needs at
+  least `P95_MIN_N` samples (default 20); below that the field stays None with an i18n reason, so the
+  UI can say "not enough data" instead of showing a single-sample number. p95 is computed per range,
+  not globally. The rollup table carries one nullable `p95` column — `n/avg/vmin/vmax` cannot hold a
+  percentile because a percentile needs the values, not a running aggregate.
+- **Context utilisation** as a percentage, clamped to [0, 100] with the same rule as `kv_usage`. If the
+  engine does not report it, the field stays None and is not guessed.
+- **GPU throttle reasons** as short machine-readable codes: `hw`, `sw_power_cap`, `thermal`, `memory`,
+  `none`. Read from the metrics fields where present; no shell, no `nvidia-smi` call.
+
+## Health states and alerts
+
+States come from a trailing window (120 s), never from a single sample, with a minimum count **and**
+span for every non-ok state — otherwise one failed poll flips the UI. Rules in `health.py`:
+
+| State | Rule |
+|---|---|
+| `offline` | no answer in `OFFLINE_N` samples with span |
+| `degraded` | out-of-range or non-finite metric in `BAD_N` samples with span; or engine answers but metrics are missing `METRICS_GAP_N` rounds in a row |
+| `stuck` | rate zero while a request is in flight for more than `STUCK_AFTER_S` |
+| `ok` | none of the above |
+
+Miners are only reported, never controlled by this package (`miner.stuck`).
+
+`alerts.py` fires on a **transition** into `stuck` or `offline`, not on a stable state: one alert per
+episode, a debounce window (default 120 s) and a minimum dwell (5–30 s). The first observation of an
+object only sets the baseline and never alerts, so a node that is already offline at startup does not
+alarm. Recovery does not alert. Delivery is optional on both paths — `alert_webhook_url` (http/https,
+urllib POST, 5 s timeout) or `alert_command` (absolute executable path, called as an argument list,
+never a shell). Without a hook the alert is only logged. Delivery runs in a daemon thread so `/api/all`
+is never delayed.
+
+Health evaluation runs when `/api/all` is polled: without a client polling, no alerts are produced.
+
+## Security (V2)
+
+- **Host allow-list** (`allowed_hosts` in `config.json`) against DNS rebinding: a foreign Host header
+  gets 421. Empty means all hosts as before.
+- **Origin check on GET and POST**: fetch/XHR send an Origin, a form GET does not — so the check is on
+  both routes, and no Origin stays accepted.
+- gzip only when the client asks for it (`q > 0`), `q=0` is respected.
+- Error log rotates at 1 MB with a lock; test runs with `--config` write into their own folder, not
+  into the repo.
 
 ## Languages
 
@@ -224,6 +294,23 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 - Two configuration pages open at the same time do not overwrite each other: the server rejects
   saving an outdated state. Changes are logged to `config-changes.log`.
 - Comfortable up to about 10–12 engines; technically ~50 are possible (~4 KiB per engine and poll).
+- A request path can wait on the collect lock while a sampler wave runs; the wait is about as long as
+  the slowest machine's timeout. Within one store instance the locks serialise writer and readers —
+  WAL only helps across connections, and `busy_timeout` (5 s) covers a transient "database is locked".
+- p95 is exact while the samples of its window are inside raw retention; after they are pruned the
+  stored per-bucket percentiles are combined weighted by their counts, which is the best the store can
+  do.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests      # 110 tests, standard library only
+```
+
+108 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
+phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
+suite covers. Test runs use placeholder values in `/tmp/opencode/<package>/`, never a copy of the
+production config with keys or a password hash, and they do not restart the service.
 
 ## License
 

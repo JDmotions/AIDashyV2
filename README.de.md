@@ -7,6 +7,10 @@ Ein konfigurierbares Dashboard für mehrere KI-Modelle. Zum Start sind Strata, P
 Telemetrie für mehrere LLM-Server (Maya / Basalt / Strata) im LAN: Auslastung, VRAM, Leistung,
 Durchsatz, letzte Requests, Miner-Steuerung. Ein Python-Prozess ohne Abhängigkeiten (nur Standardbibliothek).
 
+V2 ergänzt das, was V1 nicht konnte, weil die Sammlung nur lief, während ein Browser offen war:
+ein Background-Sampler, der Verlauf in SQLite schreibt, Health-States mit Gründen, Alerts bei
+Übergang und Perzentil-Metriken statt Momentwerten.
+
 <p align="center">
   <img src="docs/screenshot-desktop.png" alt="AIdashy – Desktop-Ansicht" width="78%">
   <img src="docs/screenshot-mobile.png" alt="AIdashy – Handy-Ansicht" width="20%">
@@ -15,7 +19,7 @@ Durchsatz, letzte Requests, Miner-Steuerung. Ein Python-Prozess ohne Abhängigke
 ## Neues System einrichten
 
 ```bash
-git clone https://github.com/JDmotions/AIdashy.git <DASHBOARD_DIR> && cd <DASHBOARD_DIR>
+git clone https://github.com/JDmotions/AIDashyV2.git <DASHBOARD_DIR> && cd <DASHBOARD_DIR>
 python3 server.py            # <DASHBOARD_DIR> = beliebiger Ordner; legt config.json aus config.default.json an, läuft auf :8095
 ```
 
@@ -93,6 +97,74 @@ systemctl --user daemon-reload && systemctl --user enable --now gpu-agent.servic
 
 Das Dashboard fragt ihn automatisch auf Port 9835 ab (`gpu_agent_port` in `config.json`).
 Unter Windows z. B. per geplanter Aufgabe `pythonw gpu-agent.py` bei der Anmeldung starten.
+
+## Verlauf und Background-Sampler
+
+V1 hat nur gesammelt, während ein Browser offen war — nichts blieb nach einem Reload erhalten, und ein
+Benchmark war nicht möglich. V2 sammelt im `poll_s`-Intervall in einem eigenen Thread, ob jemand schaut
+oder nicht, und schreibt jede Probe in SQLite (`history.db`, neben `config.json`).
+
+- **Tabellen**: `samples` (eine Zeile pro Runde und Metrik) plus `rollups` pro Minute/Stunde/Tag. Das
+  schmale Format ist bewusst: Ein Node meldet nur die Metriken, die er hat — ein breites Schema bräuchte
+  eine NULL-Spalte pro Metrik und eine Migration für jeden neuen Key.
+- **Retention** läuft beim Schreiben (alle `check_writes` Schreibvorgänge), nie als Cron: Rohproben
+  bleiben 24 h, Rollups 30 d. Beides im `history`-Block von `config.json`.
+- **Range switch** `1 h | 24 Std | 7 Tage | 30 Tage` über `GET /api/history?node=<id>&range=…`, maximal
+  500 Punkte pro Node; die feinste Ebene, die in die Grenze passt, wird automatisch gewählt. Eine
+  unbekannte Range fällt auf 1 h zurück statt zu fehlerisieren, damit ein alter Link funktioniert.
+- **Kostenkontrolle**: Ein Host, der `SKIP_AFTER` Runden in Folge nicht antwortet, wird bis zum nächsten
+  `rediscover_s`-Fenster übersprungen. Eine Runde, in der er antwortet, setzt den Zähler zurück. Der Cache
+  ist bewusst die letzte bekannte Wahrheit — die Gate ist eine Kostenentscheidung der Sampler-Runde, kein
+  Merkmal der Daten.
+
+## Perzentile, context utilisation, throttle reasons
+
+Momentwerte sind für eine Latenzaussage nicht brauchbar, deshalb rechnet V2 aus gespeicherten Proben:
+
+- **TTFT p95** pro Node über die gewählte Range, nearest rank, nur Standardbibliothek. Braucht mindestens
+  `P95_MIN_N` Proben (Standard 20); darunter bleibt das Feld None mit einem i18n-Grund, damit die UI
+  "nicht genug Daten" sagen kann statt eine Einzelwert-Zahl zu zeigen. p95 wird pro Range gerechnet, nicht
+  global. Die Rollup-Tabelle trägt eine nullable `p95`-Spalte — n/avg/vmin/vmax können keine Percentile
+  tragen, weil ein Percentile die Werte braucht, nicht eine laufende Aggregation.
+- **Context utilisation** als Prozent, geklemmt auf [0, 100] nach derselben Regel wie `kv_usage`. Wenn die
+  Engine nichts meldet, bleibt das Feld None und wird nicht geschätzt.
+- **GPU throttle reasons** als kurze maschinenlesbare Codes: `hw`, `sw_power_cap`, `thermal`, `memory`,
+  `none`. Gelesen aus den Metric-Feldern, wo sie vorhanden sind; kein Shell, kein nvidia-smi-Aufruf.
+
+## Health-States und Alerts
+
+States kommen aus dem Trailing-Fenster (120 s), nie aus einer Einzelprobe, mit Mindestanzahl **und**
+Mindestspan für jeden non-ok State — sonst flippt eine einzelne fehlgeschlagene Runde die Anzeige. Regeln
+in `health.py`:
+
+| State | Regel |
+|---|---|
+| `offline` | keine Antwort in `OFFLINE_N` Proben mit Span |
+| `degraded` | außerhalb des Bereichs oder nicht-endlicher Wert in `BAD_N` Proben mit Span; oder Engine antwortet, aber die Metriken fehlen `METRICS_GAP_N` Runden in Folge |
+| `stuck` | Rate null, während ein Request in Arbeit ist, länger als `STUCK_AFTER_S` |
+| `ok` | nichts davon |
+
+Miner werden nur gemeldet, von diesem Paket nie gesteuert (`miner.stuck`).
+
+`alerts.py` feuert beim **Übergang** in `stuck` oder `offline`, nicht auf einen stabilen Zustand: ein Alert
+pro Episode, Debounce-Fenster (Standard 120 s) und Mindest-Dwell (5–30 s). Die erste Beobachtung eines
+Objekts setzt nur den Baseline-Wert und alarmiert nie — ein Node, der beim Start schon offline ist,
+alarmiert nicht. Recovery alarmiert nicht. Lieferung ist auf beiden Wegen optional: `alert_webhook_url`
+(http/https, urllib POST, 5 s Timeout) oder `alert_command` (absoluter ausführbarer Pfad, als Argumentliste
+aufgerufen, nie ein Shell). Ohne Hook wird der Alert nur protokolliert. Lieferung läuft im Daemon-Thread,
+damit `/api/all` nicht verzögert wird.
+
+Health-Auswertung läuft, wenn `/api/all` abgefragt wird: ohne pollenden Client entstehen keine Alerts.
+
+## Sicherheit (V2)
+
+- **Host-Allow-List** (`allowed_hosts` in `config.json`) gegen DNS-Rebinding: ein fremder Host-Header gibt
+  421. Leer bedeutet wie bisher alle Hosts.
+- **Origin-Prüfung auf GET und POST**: fetch/XHR senden einen Origin, ein Formular-GET nicht — deshalb sitzt
+  die Prüfung auf beiden Routen, und ohne Origin bleibt es akzeptiert.
+- gzip nur, wenn der Client es verlangt (`q > 0`); `q=0` wird respektiert.
+- Fehlerlog rotiert bei 1 MB mit Lock; Testläufe mit `--config` schreiben in den eigenen Ordner, nicht ins
+  Repo.
 
 ## Sprachen
 
@@ -225,6 +297,24 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 - Zwei gleichzeitig offene Konfig-Seiten überschreiben sich nicht: Der Server lehnt das Speichern
   eines veralteten Stands ab. Änderungen stehen in `config-changes.log`.
 - Übersichtlich bis etwa 10–12 Engines; technisch sind ~50 möglich (Datenmenge ~4 KiB pro Engine und Abfrage).
+- Ein Request kann auf dem Collect-Lock warten, während eine Sampler-Wave läuft — die Wartezeit ist etwa
+  so lang wie der Timeout des langsamsten Rechners. Innerhalb einer store-Instanz serialisieren die Locks
+  Writer und Reader; WAL hilft nur über Verbindungen hinweg, und `busy_timeout` (5 s) fängt ein
+  vorübergehendes "database is locked" ab.
+- p95 ist exakt, solange die Proben seines Fensters noch in der Raw-Retention liegen. Danach werden die
+  gespeicherten Per-Bucket-Perzentile gewichtet nach ihrer Anzahl kombiniert — das Beste, was der Speicher
+  dann noch kann.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests      # 110 Tests, nur Standardbibliothek
+```
+
+108 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
+Rate zeigt Phase prefill, was ein per-Adapter-Flag braucht). `tests/README.md` listet die offenen Punkte und
+was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/opencode/<paket>/`, nie eine Kopie der
+Produktionsconfig mit Keys oder Passwort-Hash, und starten den Dienst nicht neu.
 
 ## Lizenz
 
