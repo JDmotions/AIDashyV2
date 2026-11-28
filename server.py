@@ -44,6 +44,10 @@ CFG = json.loads(CFG_PATH.read_text())
 
 # Error log in the config folder (rotates at 1 MB). Test runs with --config do not write into the repo.
 LOG_PATH = ROOT / "dashboard.log" if CLI_CONFIG is None else CFG_PATH.parent / "dashboard.log"
+# History DB in the same folder, for the same reason. CD_HISTORY_DB is what store.py reads, so a second
+# instance of store.py (health.py loads it by path) resolves to the same file instead of opening its own.
+DB_PATH = Path(os.environ.get("CD_HISTORY_DB") or (CFG_PATH.parent / "history.db"))
+os.environ["CD_HISTORY_DB"] = str(DB_PATH)
 LOG_LOCK = threading.Lock()      # ThreadingHTTPServer: log_error runs from several threads at once
 _LOG_FH = None                   # kept open, reopened after a rotation so writes never hit the renamed inode
 
@@ -191,6 +195,20 @@ import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("engines", ROOT / "engines.py")
 engines = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(engines)
+
+# H1/H2 (store.py) + H3/H4 (read-only exposure in /api/all): the storage seam, rule-based health
+# states and transition alerts. Loaded by path like engines.py; absent modules just mean no data.
+# store is registered in sys.modules, so health.py and engines.py reuse this instance (one connection,
+# the _opts set by store.init()) instead of loading their own copy by path.
+for _name in ("store", "health", "alerts"):
+    try:
+        _hspec = _ilu.spec_from_file_location(_name, ROOT / f"{_name}.py")
+        globals()[_name] = _ilu.module_from_spec(_hspec)
+        _hspec.loader.exec_module(globals()[_name])
+        if _name == "store":
+            sys.modules["store"] = globals()[_name]
+    except Exception:
+        globals()[_name] = None
 
 
 I18N_DIR = ROOT / "i18n"
@@ -710,22 +728,137 @@ COLLECT = {"at": 0, "data": None}
 COLLECT_LOCK = threading.Lock()
 
 
-def collect_all():
+def collect_all(sampler=False):
     """Query all hosts in parallel. The result is cached briefly so several open browsers
-    (phone, desktop, tunnel) don't each trigger their own query wave to all nodes."""
+    (phone, desktop, tunnel) don't each trigger their own query wave to all nodes.
+
+    sampler=True marks the background wave (H1): hosts that failed SKIP_AFTER rounds in a row are not
+    queried until their next rediscover window, and the per-host counters are updated. The request path
+    always queries every host, so a viewer still sees an unreachable machine as a card with an error.
+
+    Decision on the gated wave, no behaviour change here: the cache is deliberately the last known truth,
+    so a request inside the cache window gets the sampler's snapshot - the gated hosts are not marked as a
+    separate column in the cache, because the gate is a cost decision of the sampler round, not a property
+    of the data, and the next request wave outside the cache window queries those hosts again; if the UI
+    needs to show them, the already existing SAMPLER["skipped"] counter is the place to read it from."""
     with COLLECT_LOCK:
         if COLLECT["data"] and time.time() - COLLECT["at"] < min(1.5, CFG.get("poll_s", 2) * 0.75):
             return json.loads(json.dumps(COLLECT["data"]))
-        with ThreadPoolExecutor(max(1, min(64, len(CFG["machines"])))) as ex:
-            nodes = [d for lst in ex.map(collect_machine, CFG["machines"]) for d in lst]
+        machines = CFG["machines"]
+        if sampler:
+            machines = [m for m in machines if host_gate(m["host"])]
+            if not machines:
+                # nothing to poll this round: serve the last snapshot, do not write an empty one
+                return json.loads(json.dumps(COLLECT["data"] or {"time": time.time(), "nodes": []}))
+        with ThreadPoolExecutor(max(1, min(64, len(machines)))) as ex:
+            nodes = [d for lst in ex.map(collect_machine, machines) for d in lst]
         # OpenAI fallback whose model a properly detected engine already serves = proxy in front -> no card
         known = {str(d.get("model") or "").lower() for d in nodes if d.get("online") and d.get("service") != "openai"}
         nodes = [d for d in nodes if not (d.get("service") == "openai" and d.get("online")
                                           and str(d.get("model") or "").lower() in known)]
         for d in nodes:
             remember_peaks(d)
+        for host in sorted({d.get("host") for d in nodes if d.get("host")}):
+            with HIST_FAIL_LOCK:      # taken inside COLLECT_LOCK; no path takes them in the other order
+                f = HIST_FAIL.setdefault(host, {"n": 0, "at": time.time()})
+                f["at"] = time.time()
+                f["n"] = 0 if any(d.get("host") == host and d.get("online") for d in nodes) else f["n"] + 1
         COLLECT.update(at=time.time(), data={"time": time.time(), "nodes": nodes})
         return json.loads(json.dumps(COLLECT["data"]))
+
+
+# ---------------------------------------------------------------- H1 + H2: sampler and history storage
+HIST_DEFAULTS = {"enabled": True, "max_points": 500, "raw_retention_s": 86400,
+                 "retention_s": 2592000, "check_writes": 200}
+HIST_RANGES = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000}
+SKIP_AFTER = 5             # cost control: an unreachable host is not polled every interval
+
+HIST_FAIL = {}             # host -> {"n": consecutive rounds with no answer, "at": ts of the last one}
+HIST_FAIL_LOCK = threading.Lock()
+SAMPLER = {"rounds": 0, "rows": 0, "skipped": 0, "last_round_s": 0.0, "thread": None}
+STORE_OK = True            # storage state; one log line when it flips, not one per interval
+
+
+def history_cfg():
+    """History options from config.json, defaults for anything missing or unparseable."""
+    out = dict(HIST_DEFAULTS)
+    for k, v in (CFG.get("history") or {}).items():
+        if k not in out:
+            continue
+        try:
+            out[k] = bool(v) if k == "enabled" else int(v)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def host_gate(host):
+    """May this host be polled in this round? A host that failed SKIP_AFTER rounds in a row is skipped
+    until the next rediscover window (rediscover_s); a round where it answers clears the counter."""
+    with HIST_FAIL_LOCK:
+        f = HIST_FAIL.get(host)
+        if not f or f["n"] < SKIP_AFTER:
+            return True
+        if time.time() - f["at"] >= CFG.get("rediscover_s", 30):
+            f["n"] = 0          # the next rediscover is due: try it again
+            return True
+        return False
+
+
+def store_wave(d, now=None):
+    """Write the samples of one wave to SQLite. If storage is unavailable, the dashboard keeps the last
+    in-memory snapshot and one line is logged - only when the state changes, so a broken DB does not
+    fill the log every interval."""
+    global STORE_OK
+    if store is None or not history_cfg()["enabled"]:
+        return 0
+    try:
+        t = int(now or d.get("time") or time.time())
+        rows = 0
+        for node in d.get("nodes") or []:
+            s = store.sample_from_node(node, t)
+            if health is not None:
+                s["gpu_bad_n"] = health.gpu_bad_n(node)   # every GPU, not only gpus[0] (H3 degraded rule)
+            rows += store.record(node.get("id"), s)
+        if not STORE_OK:
+            STORE_OK = True
+            log_error(f"history storage: ok again ({DB_PATH.name})")
+        return rows
+    except Exception as ex:
+        if STORE_OK:
+            STORE_OK = False
+            log_error(f"history storage: {type(ex).__name__}: {ex}")
+        return 0
+
+
+def sampler_loop():
+    """H1: collect on the poll_s interval even when no browser is open, then store the samples.
+    A node is polled at most once per interval: a round that falls inside the cache window is served
+    from the cache instead of starting a second query wave. All shared state goes through the locks."""
+    while True:
+        t0 = time.time()
+        try:
+            d = collect_all(sampler=True)
+            SAMPLER["rounds"] += 1
+            SAMPLER["rows"] += store_wave(d, now=t0)
+            SAMPLER["last_round_s"] = time.time() - t0
+        except Exception as ex:
+            log_error(f"sampler: {type(ex).__name__}: {ex}")
+        nap = CFG.get("poll_s", 2) - (time.time() - t0)
+        if nap > 0:
+            time.sleep(nap)
+
+
+def start_sampler():
+    """The single sampler thread. The store is pointed at the DB in the config folder before the first write."""
+    o = history_cfg()
+    if store is None or not o["enabled"]:
+        return None
+    store.init(DB_PATH, **{k: v for k, v in o.items() if k != "enabled"})
+    t = threading.Thread(target=sampler_loop, daemon=True)
+    t.start()
+    SAMPLER["thread"] = t
+    return t
 
 
 
@@ -993,7 +1126,8 @@ def import_config(data, allow_privileged):
     notes = []
     new = {k: data.get(k, CFG.get(k)) for k in ("port", "host", "timeout_s", "poll_s", "rediscover_s",
                                                   "scan_ports", "key_files", "machines", "services", "engines",
-                                                  "allowed_hosts")}
+                                                  "allowed_hosts", "alert_webhook_url", "alert_command",
+                                                  "alert_debounce_s", "history")}
     imp_keys = [k for k in data.get("keys") or [] if isinstance(k, str) and k.strip()]
     if imp_keys:
         new["keys"] = [{"value": k} for k in imp_keys]
@@ -1043,7 +1177,9 @@ def apply_config(new, miners=None):
             err.append(M("srv.port_range"))
     except Exception:
         err.append(M("srv.port_invalid"))
-    hosts, herr = clean_allowed_hosts(new.get("allowed_hosts", CFG.get("allowed_hosts") or []))
+    # import_config passes None for a key missing in both the file and CFG: treat it as "not set".
+    _ah = new.get("allowed_hosts")
+    hosts, herr = clean_allowed_hosts(_ah if _ah is not None else (CFG.get("allowed_hosts") or []))
     if herr:
         err.append(M("srv.allowed_hosts", e=herr))
     keys = []
@@ -1058,6 +1194,43 @@ def apply_config(new, miners=None):
         if sid:
             services[sid] = {"name": str(sv.get("name") or sid.title()), "color": str(sv.get("color") or "#9d9daa"),
                              "ui": str(sv.get("ui") or "/")}
+    # H4 keys: webhook (http/https URL), command hook (absolute executable path, called as
+    # a list - never a shell), debounce seconds 5..3600. Empty = keep/default, like before.
+    webhook = str(new.get("alert_webhook_url", CFG.get("alert_webhook_url")) or "").strip()
+    if webhook:
+        import urllib.parse as _up
+        _u = _up.urlsplit(webhook)
+        if _u.scheme not in ("http", "https") or not _u.netloc:
+            err.append(M("srv.alert_webhook_invalid"))
+    acmd = str(new.get("alert_command", CFG.get("alert_command")) or "").strip()
+    if acmd:
+        _p = Path(acmd)
+        if not _p.is_absolute() or not _p.is_file() or not os.access(str(_p), os.X_OK):
+            err.append(M("srv.alert_command_invalid"))
+    try:
+        # Empty (or missing) falls back to the default, so an exported config with "" stays importable.
+        _raw = new.get("alert_debounce_s", CFG.get("alert_debounce_s"))
+        _raw = "" if _raw is None else str(_raw).strip()
+        adeb = int(_raw) if _raw else getattr(alerts, "DEFAULT_DEBOUNCE", 120)
+        if not 5 <= adeb <= 3600:
+            raise ValueError
+    except (TypeError, ValueError):
+        err.append(M("srv.alert_debounce_invalid"))
+    # H2 history block: sane bounds, missing or unparsable values fall back to the default. Unknown keys
+    # are ignored (the config page does not edit this block yet), so a save cannot break the sampler.
+    hist = dict(HIST_DEFAULTS)
+    for k, v in (new.get("history") or CFG.get("history") or {}).items():
+        if k == "enabled":
+            hist[k] = bool(v)
+        elif k in HIST_DEFAULTS:
+            try:
+                hist[k] = int(v)
+            except (TypeError, ValueError):
+                pass
+    hist["max_points"] = min(HIST_DEFAULTS["max_points"], max(10, hist["max_points"]))
+    hist["check_writes"] = max(1, min(10000, hist["check_writes"]))
+    hist["retention_s"] = max(60, hist["retention_s"])
+    hist["raw_retention_s"] = max(60, min(hist["retention_s"], hist["raw_retention_s"]))
     if err:
         return False, err
     restart = int(new.get("port", CFG["port"])) != CFG["port"] or str(new.get("host", CFG["host"])) != CFG["host"]
@@ -1069,11 +1242,15 @@ def apply_config(new, miners=None):
            "allowed_hosts": hosts,
            "key_files": [str(f).strip() for f in new.get("key_files") or [] if str(f).strip()],
            "machines": machines, "services": services,
+           "alert_webhook_url": webhook, "alert_command": acmd, "alert_debounce_s": adeb,
+           "history": hist,
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
            **({"auth": CFG["auth"]} if CFG.get("auth") else {})}
-    path = ROOT / "config.json"
+    # CFG_PATH, not ROOT/config.json: a test run with --config must never overwrite the production
+    # config (same file in production, so no change there; set_password already writes CFG_PATH).
+    path = CFG_PATH
     try:   # backup contains keys + password hash -> readable by the owner only
-        bak = ROOT / "config.json.bak"
+        bak = CFG_PATH.with_name(CFG_PATH.name + ".bak")
         bak.write_text(path.read_text())
         bak.chmod(0o600)
     except Exception:
@@ -1226,6 +1403,35 @@ class H(BaseHTTPRequestHandler):
             return self._send(code, body, "application/json; charset=utf-8", headers)
         self._send(code, body, "application/json; charset=utf-8")
 
+    def _history(self, q):
+        """GET /api/history?node=<id>&range=1h|24h|7d|30d - rollups for the range switch, max 500 points
+        per node. Stays language-independent: the client renders message_key in its own language, like
+        auth_state in /api/discover. Without a node the stored node ids are listed so the UI can pick one.
+        An unknown range falls back to 1h instead of erroring, so an old link keeps working."""
+        params = dict(x.split("=", 1) for x in q.split("&") if "=" in x)
+        node = str(params.get("node") or "").strip()[:120]
+        rng = str(params.get("range") or "1h").strip().lower()
+        if rng not in HIST_RANGES:
+            rng = "1h"
+        try:
+            max_points = min(HIST_DEFAULTS["max_points"], max(1, int(params.get("max_points") or
+                                                                HIST_DEFAULTS["max_points"])))
+        except (TypeError, ValueError):
+            max_points = HIST_DEFAULTS["max_points"]
+        if store is None:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+        try:
+            if not node:
+                return self._json(200, {"ok": True, "nodes": store.nodes(), "count": 0, "points": [],
+                                        "message_key": "hist.no_data"})
+            level, pts = store.points(node, HIST_RANGES[rng], max_points)
+        except Exception as ex:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")]})
+        return self._json(200, {"ok": True, "node": node, "range": rng, "level": level,
+                                "window_s": HIST_RANGES[rng], "max_points": max_points,
+                                "count": len(pts), "points": pts,
+                                "message_key": "hist.no_data" if not pts else None})
+
     # --- Login
     def _client(self):
         return self.headers.get("Cf-Connecting-IP") or self.client_address[0]
@@ -1353,11 +1559,22 @@ class H(BaseHTTPRequestHandler):
             return self._screenshot(q)
         if p == "/api/bg":
             return self._json(200, sorted(n.name for n in BG_DIR.glob("*") if BG_RE.fullmatch(n.name)))
+        if p == "/api/history":
+            return self._history(q)
         if p == "/api/all":
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)
             d["miners"] = miner_status()
             d["remote"] = self._via_tunnel()
+            # H3/H4 (read-only): states from the rollup window; alerts fire on transitions
+            # only and are delivered in a daemon thread (never delay this response).
+            if health and alerts:
+                try:
+                    d["health"] = health.evaluate(d, CFG)
+                    d["health"]["alerts"] = alerts.process(d, CFG, log=log_error,
+                                                           msg=lambda k, **p: T("en", k, **p))
+                except Exception as ex:
+                    log_error(f"health/alerts: {type(ex).__name__}: {ex}")
             self._json(200, d, compress=True)
         elif p == "/api/config":
             self._json(200, public_config())
@@ -1503,6 +1720,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--set-password":
         set_password(sys.argv[2])
         raise SystemExit(0)
+    t = start_sampler()          # H1: collect and store even when no browser is open
     srv = ThreadingHTTPServer((CFG.get("host", "0.0.0.0"), CLI_PORT or CFG.get("port", 8095)), H)
-    print(f"cluster-dashboard on :{CLI_PORT or CFG.get('port', 8095)}", flush=True)
+    print(f"cluster-dashboard on :{CLI_PORT or CFG.get('port', 8095)}"
+          f"{' + sampler' if t else ''} db={DB_PATH}", flush=True)
     srv.serve_forever()

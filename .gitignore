@@ -16,6 +16,9 @@ tunnel.url.last
 shots/
 backgrounds/
 dashboard.log*
+# SQLite history (H2): the database and its WAL/shared-memory side files are runtime state
+history.db*
+*.lock
 __pycache__/
 # Binary (download: github.com/cloudflare/cloudflared/releases)
 bin/cloudflared

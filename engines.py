@@ -8,15 +8,19 @@ Supported: llama.cpp (llama-server), vLLM, SGLang, Hugging Face TGI, TabbyAPI, O
 KoboldCpp, NVIDIA Triton, Aphrodite (vLLM-like) and, as a fallback, any OpenAI-compatible API (/v1/models).
 Sources for endpoints and metric names: see README, section "Other engines".
 """
+import importlib.util
 import json
 import math
+import os
 import re
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import deque
 from os.path import basename
+from pathlib import Path
 
 TIMEOUT = 1.5
 
@@ -131,11 +135,212 @@ def pmean(P, base):
     return r if math.isfinite(r) else None
 
 
+def pbucket(P, base):
+    """Histogram buckets as {le: cumulative count}. Nothing to aggregate here: a bucket is one point
+    of the distribution, so it is read as it is (the percentile maths lives in p95())."""
+    out = {}
+    for lab, v in P.get(base + "_bucket", []):
+        le = lab.get("le")
+        if le is None:
+            continue
+        out[le] = v
+    return out
+
+
 # ------------------------------------------------------------------ Rates + history
 _STATE = {}
 _HIST = {}
+_TTFT = {}         # node id -> deque of (ts, sample in seconds) - window used when no store is set
+_TTFT_PREV = {}    # node id -> {le: cumulative count} of the last poll, for the bucket deltas
 _LOCK = threading.Lock()
 HIST_KEYS = ("tok_s", "prefill", "cpu", "gpu_util", "gpu_temp", "gpu_power")
+TTFT_MAX = 500     # size of the fallback window, same as the store's max_points
+
+
+# ------------------------------------------------------------------ T1: p95, context utilisation, throttle codes
+TTFT_KEY = "ttft"       # store.py key of the raw per-request TTFT samples, in seconds
+# The percentile definition (nearest rank, q = store.P95_Q, min_n = store.P95_MIN_N) lives only in
+# store.py; engines.py reaches it through _store_module(), see percentile() below.
+P95_WINDOW_S = 3600     # default window = the 1h range of the range switch (p95 is per range, not global)
+THROTTLE_CODES = ("hw", "sw_power_cap", "thermal", "memory", "none")
+
+# Single flag per series, the code read from the metric name (dcgm-exporter / nvidia-exporter style).
+_THROTTLE_NAME = (
+    ("hw", ("hw_slowdown", "hw_throttle", "power_brake")),
+    ("sw_power_cap", ("sw_power_cap", "power_cap", "power_scaling")),
+    ("thermal", ("thermal",)),
+    ("memory", ("memory", "mem_busy")),
+)
+# DCGM field 112 is one bitmask per GPU (1:1 with NVML); only the flags that map to a code above.
+_THROTTLE_BITS = ((0x08, "hw"), (0x04, "sw_power_cap"), (0x20, "thermal"), (0x40, "thermal"),
+                  (0x80, "hw"))
+
+
+def clamp_pct(v):
+    """Percentage clamped to [0, 100] - the same rule as kv_usage (tests/README.md): a gauge can
+    skew after a restart, and a non-finite value is never reported as a number."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return max(0.0, min(100.0, float(v)))
+
+
+def context_util(used, total):
+    """used / max_context as a percentage, clamped to [0, 100]. None when the engine does not report
+    both numbers - the field is never guessed."""
+    if isinstance(used, (int, float)) and not isinstance(used, bool) and total:
+        return clamp_pct(used / total * 100)
+    return None
+
+
+_STORE_MOD = None
+
+
+def _store_module():
+    """store.py as a module, without opening a DB (importing it has no side effects; the connection
+    is opened on the first query). The instance server.py registered in sys.modules wins, so the
+    service runs one store instance; otherwise it is loaded once by path and cached - never per call.
+    None when store.py is missing or fails to load."""
+    global _STORE_MOD
+    m = sys.modules.get("store")
+    if m is not None:
+        return m
+    if _STORE_MOD is None:
+        f = Path(__file__).resolve().parent / "store.py"
+        if not f.exists():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location("store", f)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+        except Exception:
+            return None
+        _STORE_MOD = m
+    return _STORE_MOD
+
+
+def p95_min_n():
+    """Minimum sample count for a p95 (store.P95_MIN_N); None without store.py."""
+    m = _store_module()
+    return getattr(m, "P95_MIN_N", None) if m is not None else None
+
+
+def percentile(values, q=None, min_n=None):
+    """Seam to store.percentile, the single definition of the nearest-rank percentile with the
+    min_n rule. Without store.py there is no percentile at all (None -> t1.no_data)."""
+    m = _store_module()
+    if m is None:
+        return None
+    return m.percentile(values, m.P95_Q if q is None else q, min_n)
+
+
+def ttft_samples(node_id, P, base, now=None):
+    """Per-request TTFT samples in seconds from the histogram bucket deltas between two polls.
+    Buckets are cumulative counts, so a percentile needs the delta of the last poll, not the mean:
+    pmean() would report one number for all requests since start. Each new request in a bucket is
+    recorded at the midpoint of that bucket - the resolution of the histogram. A lower count than
+    the last poll means the engine restarted (like rates()), so that poll contributes nothing.
+    Returns the samples of this poll, capped so a burst cannot grow the window unbounded."""
+    cur = pbucket(P, base)
+    if not cur:
+        return []
+    prev = _TTFT_PREV.get(node_id)
+    out = []
+    if prev:
+        # le values are cumulative, so sort them as numbers ("+Inf" last) and delta against the
+        # previous bucket; the midpoint of two le boundaries is the sample value.
+        order = sorted(cur, key=lambda le: math.inf if le == "+Inf" else float(le))
+        for i, le in enumerate(order):
+            lo = None if i == 0 else (0.0 if order[i - 1] == "+Inf" else float(order[i - 1]))
+            if lo is None or le == "+Inf":
+                continue                      # the open bucket cannot give a midpoint
+            hi = float(le)
+            d = cur[le] - prev.get(le, 0)
+            for _ in range(min(int(d), TTFT_MAX - len(out))):
+                out.append((lo + hi) / 2)
+            if len(out) >= TTFT_MAX:
+                break
+    _TTFT_PREV[node_id] = cur
+    now = now or time.time()
+    with _LOCK:
+        h = _TTFT.setdefault(node_id, deque(maxlen=TTFT_MAX))
+        for v in out:
+            h.append((now, v))
+    return out
+
+
+def ttft_window(node_id, window_s=None, now=None):
+    """Samples of one node inside window_s, newest last."""
+    now = now or time.time()
+    with _LOCK:
+        h = list(_TTFT.get(node_id) or [])
+    return [v for ts, v in h if ts >= now - (window_s or P95_WINDOW_S)]
+
+
+def _store():
+    """Store seam, same pattern as health.py: use the store only when the service points it at a DB
+    (server.py exports CD_HISTORY_DB); engines.py never opens a DB of its own, so tests stay clean."""
+    if not os.environ.get("CD_HISTORY_DB"):
+        return None
+    return _store_module()
+
+
+def ttft_p95(node_id, window_s=None, min_n=None, q=None, now=None):
+    """p95 of the stored TTFT samples for one node over the history window - per range, not globally.
+    The store when the service has one (store.p95), else the in-memory window of this module.
+    exact is True when the window is inside the raw retention, so the value is the percentile of the
+    stored samples themselves; beyond it the store can only combine the per-bucket percentiles, which
+    is an approximation. Returns {p95, n, min_n, exact, window_s, key, message_key}."""
+    min_n = min_n or p95_min_n()
+    window_s = int(window_s or P95_WINDOW_S)
+    m = _store()
+    if m is not None:
+        try:
+            val, n = m.p95(node_id, TTFT_KEY, window_s, min_n, now)
+            raw = int(getattr(m, "_opts", {}).get("raw_retention_s", 86400))
+            return {"p95": val, "n": n, "min_n": min_n, "exact": window_s <= raw,
+                    "window_s": window_s, "key": TTFT_KEY,
+                    "message_key": None if val is not None else "t1.no_data"}
+        except Exception:
+            pass
+    v = ttft_window(node_id, window_s, now)
+    val = percentile(v, q, min_n)
+    return {"p95": val, "n": len(v), "min_n": min_n, "exact": True, "window_s": window_s,
+            "key": TTFT_KEY, "message_key": None if val is not None else "t1.no_data"}
+
+
+def _throttle_code(name):
+    """Short code of a single-flag series: the code comes from the metric name or from the label value
+    (dcgm-exporter spellings such as hw_slowdown, sw_power_cap, thermal, memory)."""
+    for code, pats in _THROTTLE_NAME:
+        if any(p in name for p in pats):
+            return code
+    return None
+
+
+def throttle_codes(P):
+    """GPU throttle reasons as a list of short machine-readable codes (THROTTLE_CODES). Reads only the
+    fields the exporter actually reports - no shell, no nvidia-smi call. Accepts one series per flag
+    (name or clock_event label) and the single clock-event bitmask field. None when the engine reports
+    no throttle data at all; ["none"] when it reports flags and none of them is active."""
+    active, seen = set(), False
+    for name, series in (P or {}).items():
+        n = name.lower()
+        if "throttle" not in n and "clock_event" not in n:
+            continue
+        bitmask = "reasons" in n or "mask" in n
+        for lab, v in series:
+            raw = (lab.get("clock_event") or lab.get("throttle_reason") or lab.get("reason") or "").lower()
+            code = (raw if raw in THROTTLE_CODES else _throttle_code(raw)) or (_throttle_code(n) if not bitmask else None)
+            seen = True
+            if bitmask and not code:
+                for bit, c in _THROTTLE_BITS:
+                    if int(v) & bit:
+                        active.add(c)
+            elif code in THROTTLE_CODES and v > 0:
+                active.add(code)
+    if not seen:
+        return None
+    return [c for c in THROTTLE_CODES if c in active] or ["none"]
 
 
 def rates(node_id, counters):
@@ -188,7 +393,28 @@ def blank(pub, engine=None):
         "last": {"prompt_n": None, "cache_n": None, "prefill": None, "decode": None, "at": None},
         "requests": [], "savings": None,
         "kv_usage": None, "ttft_ms": None, "models_loaded": None,
+        # T1: p95 over the stored samples, context utilisation, GPU throttle codes
+        "ttft_p95_ms": None, "ttft_p95_n": 0, "ttft_p95_min_n": p95_min_n(), "ttft_p95_exact": None,
+        "ttft_p95_reason": None, "ttft_samples": [], "context_util": None, "throttle": None,
     }
+
+
+def fill_t1(d, P, base=None, used=None, window_s=None):
+    """T1 fields of one node: p95 over the stored TTFT samples, context utilisation, throttle codes.
+    Only what the engine actually reports is filled; a field the adapter cannot measure stays None,
+    and p95 stays None below min_n samples with the i18n reason (t1.no_data) next to it."""
+    if P:
+        if base:
+            d["ttft_samples"] = ttft_samples(d["id"], P, base)
+        d["throttle"] = throttle_codes(P)
+    r = ttft_p95(d["id"], window_s)
+    d["ttft_p95_ms"] = None if r["p95"] is None else round(r["p95"] * 1000, 1)
+    d["ttft_p95_n"], d["ttft_p95_min_n"], d["ttft_p95_exact"] = r["n"], r["min_n"], r["exact"]
+    d["ttft_p95_reason"] = None if r["p95"] is not None else {
+        "key": "t1.no_data", "params": {"n": r["n"], "min": r["min_n"]}}
+    if used is not None:
+        d["context_util"] = context_util(used, d.get("context"))
+    return d
 
 
 def _finish(d, busy, dec_rate, pf_rate=None):
@@ -250,7 +476,11 @@ def poll_llamacpp(srv, pub):
     if isinstance(slots, list):
         d["speculation"] = [f"{len(slots)} Slots"]
     text, _ = _try(u, "/metrics", [k] if k else [], raw=True)
-    running, dec, pf = _prom_family(d, parse_prom(text), srv, "llamacpp:") if text else (0, None, None)
+    P = parse_prom(text) if text else {}
+    running, dec, pf = _prom_family(d, P, srv, "llamacpp:") if P else (0, None, None)
+    # T1: llama.cpp has no per-request TTFT histogram, so p95 stays None; the throttle codes come
+    # from whatever the exporter reports.
+    fill_t1(d, P)
     d["in_flight"] = max(int(running), busy_slots)
     return _finish(d, d["in_flight"] > 0, dec, pf)
 
@@ -268,7 +498,10 @@ def poll_tabbyapi(srv, pub):
     if isinstance(st, dict) and isinstance(st.get("backend"), dict):
         d["engine"] = "TabbyAPI · " + str(st["backend"].get("name", ""))
     text, _ = _try(u, "/metrics", [k] if k else [], raw=True)
-    running, dec, pf = _prom_family(d, parse_prom(text), srv, "tabbyapi:") if text else (0, None, None)
+    P = parse_prom(text) if text else {}
+    running, dec, pf = _prom_family(d, P, srv, "tabbyapi:") if P else (0, None, None)
+    # T1: TabbyAPI has no per-request TTFT histogram either, so only the throttle codes can be read.
+    fill_t1(d, P)
     d["in_flight"] = int(running)
     return _finish(d, running > 0, dec, pf)
 
@@ -277,7 +510,7 @@ def _vllm_like(d, P, pre):
     running = psum(P, pre + "num_requests_running") or 0
     d["queued"] = psum(P, pre + "num_requests_waiting") or 0
     kv = psum(P, pre + "kv_cache_usage_perc", pre + "gpu_cache_usage_perc")
-    d["kv_usage"] = max(0.0, min(100.0, kv * 100)) if kv is not None else None   # gauge can skew after a restart
+    d["kv_usage"] = clamp_pct(kv * 100) if kv is not None else None   # gauge can skew after a restart
     pt, gen = psum(P, pre + "prompt_tokens_total"), psum(P, pre + "generation_tokens_total")
     hits = psum(P, pre + "prefix_cache_hits_total", pre + "gpu_prefix_cache_hits_total")
     q = psum(P, pre + "prefix_cache_queries_total", pre + "gpu_prefix_cache_queries_total")
@@ -286,6 +519,8 @@ def _vllm_like(d, P, pre):
         d["totals"]["reuse_pct"] = hits / q * 100
     ttft = pmean(P, pre + "time_to_first_token_seconds")
     d["ttft_ms"] = ttft * 1000 if ttft is not None else None
+    # T1: p95 of the same histogram, but over the stored samples of the window, not since start.
+    fill_t1(d, P, pre + "time_to_first_token_seconds")
     acc, drafts = psum(P, pre + "spec_decode_num_accepted_tokens_total"), psum(P, pre + "spec_decode_num_draft_tokens_total")
     if drafts:
         d["totals"].update(drafts_offered=drafts, drafts_accepted=acc, draft_acc_pct=(acc or 0) / drafts * 100)
@@ -339,7 +574,7 @@ def poll_sglang(srv, pub):
         running = psum(P, "sglang:num_running_reqs") or 0
         d["queued"] = psum(P, "sglang:num_queue_reqs") or 0
         tu = psum(P, "sglang:token_usage")
-        d["kv_usage"] = max(0.0, min(100.0, tu * 100)) if tu is not None else None
+        d["kv_usage"] = clamp_pct(tu * 100) if tu is not None else None
         pt, gen = psum(P, "sglang:prompt_tokens_total"), psum(P, "sglang:generation_tokens_total")
         _counter_totals(d, pt, gen, psum(P, "sglang:num_requests_total"))
         chr_ = psum(P, "sglang:cache_hit_rate")
@@ -347,6 +582,9 @@ def poll_sglang(srv, pub):
             d["totals"]["reuse_pct"] = chr_ * 100
         ttft = pmean(P, "sglang:time_to_first_token_seconds")
         d["ttft_ms"] = ttft * 1000 if ttft is not None else None
+        # T1: SGLang reports used tokens and the context length, so context utilisation is measured
+        # here and not guessed; the p95 comes from the stored samples of the window.
+        fill_t1(d, P, "sglang:time_to_first_token_seconds", used=psum(P, "sglang:num_used_tokens"))
         r = rates(d["id"], {"gen": gen, "pt": pt})
         dec = psum(P, "sglang:gen_throughput") or r.get("gen")
         pf = r.get("pt")
@@ -379,6 +617,9 @@ def poll_tgi(srv, pub):
             d["totals"]["decode_avg"] = 1 / tpt
         r = rates(d["id"], {"gen": gen, "pt": pt})
         dec, pf = r.get("gen"), r.get("pt")
+        # T1: TGI reports no per-request TTFT histogram, so p95 stays None; the throttle codes come
+        # from the exporter fields that are actually present.
+        fill_t1(d, P)
     d["in_flight"] = int(running)
     return _finish(d, running > 0, dec, pf)
 
@@ -473,6 +714,9 @@ def poll_triton(srv, pub):
                 g[field] = val * 100 if field == "util" else val   # Triton reports utilization as 0.0-1.0
         d["gpus"] = list(gpus.values())
         d["speculation"] = [f"{r.get('req', 0):.1f} req/s"] if r.get("req") else []
+        # T1: Triton's first-response histogram is per request, so it can feed the percentile; the
+        # throttle codes are read from the same exposition when the exporter reports them.
+        fill_t1(d, P, "nv_inference_first_response_histogram_ms")
     d["in_flight"] = int(running)
     return _finish(d, running > 0, dec)
 

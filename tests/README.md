@@ -4,7 +4,7 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (86 tests)
+python3 -m unittest discover tests -v                      # whole suite (110 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
@@ -14,6 +14,7 @@ python3 -m unittest tests.test_engines -v                  # adapter suite only 
 | `test_prom.py` | 27 | pure Prometheus helpers, `rates()`, `_finish()` |
 | `test_server_misc.py` | 13 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
+| `test_health_alerts.py` | 24 | health.py rules (offline/degraded/stuck, window cut), alerts.py transitions/delivery, import_config alert keys |
 
 Requirements: Python ≥ 3.12, no external packages (stdlib + `engines.py` from the project root;
 `tests/engines.py` registers one shared module instance, so start from the root).
@@ -21,7 +22,7 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **86 tests, OK, 1 expectedFailure** (`test_prom.py`, the one deliberately open
+Expected result: **110 tests, OK, 1 expectedFailure** (`test_prom.py`, the one deliberately open
 bug below). An ERROR, a plain FAIL or an Unexpected Success (marker outdated) must be reported.
 
 ## Decisions on the former nine expectedFailures
