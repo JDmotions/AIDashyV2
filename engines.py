@@ -9,6 +9,7 @@ KoboldCpp, NVIDIA Triton, Aphrodite (vLLM-like) and, as a fallback, any OpenAI-c
 Sources for endpoints and metric names: see README, section "Other engines".
 """
 import json
+import math
 import re
 import threading
 import time
@@ -78,6 +79,11 @@ def _try(base, path, keys=(), raw=False, timeout=TIMEOUT):
 # ------------------------------------------------------------------ Prometheus
 _LINE = re.compile(r'^([a-zA-Z_:][\w:]*)(\{.*\})?\s+(\S+)')
 _LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+_UNESC = re.compile(r'\\(["\\n])')     # exposition-format escapes inside label values: \" \\ \n
+
+
+def _unescape(v):
+    return _UNESC.sub(lambda m: "\n" if m.group(1) == "n" else m.group(1), v)
 
 
 def parse_prom(text):
@@ -93,9 +99,10 @@ def parse_prom(text):
             v = float(m.group(3))
         except ValueError:
             continue
-        if v != v:          # NaN
+        if not math.isfinite(v):        # NaN/+Inf/-Inf would leak into the JSON as bare tokens
             continue
-        out.setdefault(m.group(1), []).append((dict(_LABEL.findall(m.group(2) or "")), v))
+        labels = {k: _unescape(x) for k, x in _LABEL.findall(m.group(2) or "")}
+        out.setdefault(m.group(1), []).append((labels, v))
     return out
 
 
@@ -118,7 +125,10 @@ def plabel(P, label, *names):
 def pmean(P, base):
     """Mean of a histogram/summary since start: _sum/_count."""
     s, c = psum(P, base + "_sum"), psum(P, base + "_count")
-    return s / c if s is not None and c else None
+    if s is None or not c:
+        return None
+    r = s / c
+    return r if math.isfinite(r) else None
 
 
 # ------------------------------------------------------------------ Rates + history
@@ -267,7 +277,7 @@ def _vllm_like(d, P, pre):
     running = psum(P, pre + "num_requests_running") or 0
     d["queued"] = psum(P, pre + "num_requests_waiting") or 0
     kv = psum(P, pre + "kv_cache_usage_perc", pre + "gpu_cache_usage_perc")
-    d["kv_usage"] = kv * 100 if kv is not None else None
+    d["kv_usage"] = max(0.0, min(100.0, kv * 100)) if kv is not None else None   # gauge can skew after a restart
     pt, gen = psum(P, pre + "prompt_tokens_total"), psum(P, pre + "generation_tokens_total")
     hits = psum(P, pre + "prefix_cache_hits_total", pre + "gpu_prefix_cache_hits_total")
     q = psum(P, pre + "prefix_cache_queries_total", pre + "gpu_prefix_cache_queries_total")
@@ -329,7 +339,7 @@ def poll_sglang(srv, pub):
         running = psum(P, "sglang:num_running_reqs") or 0
         d["queued"] = psum(P, "sglang:num_queue_reqs") or 0
         tu = psum(P, "sglang:token_usage")
-        d["kv_usage"] = tu * 100 if tu is not None else None
+        d["kv_usage"] = max(0.0, min(100.0, tu * 100)) if tu is not None else None
         pt, gen = psum(P, "sglang:prompt_tokens_total"), psum(P, "sglang:generation_tokens_total")
         _counter_totals(d, pt, gen, psum(P, "sglang:num_requests_total"))
         chr_ = psum(P, "sglang:cache_hit_rate")
@@ -350,7 +360,7 @@ def poll_tgi(srv, pub):
     d = blank(pub, "TGI")
     info, _ = _try(u, "/info", [k] if k else [])
     if isinstance(info, dict):
-        d["model"] = info.get("model_id")
+        d["model"] = basename(str(info.get("model_id") or "")) or None    # HF id "org/Model" -> "Model"
         d["context"] = info.get("max_total_tokens") or info.get("max_input_tokens")
         if info.get("version"):
             d["engine"] = f"TGI {info['version']}"
@@ -460,7 +470,7 @@ def poll_triton(srv, pub):
                             ("nv_gpu_power_limit", "power_limit")):
             for lab, val in P.get(name, []):
                 g = gpus.setdefault(lab.get("gpu_uuid", "0"), {"index": len(gpus), "name": "GPU", "pcie": None})
-                g[field] = val * 100 if field == "util" else val
+                g[field] = val * 100 if field == "util" else val   # Triton reports utilization as 0.0-1.0
         d["gpus"] = list(gpus.values())
         d["speculation"] = [f"{r.get('req', 0):.1f} req/s"] if r.get("req") else []
     d["in_flight"] = int(running)

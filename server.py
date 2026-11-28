@@ -5,9 +5,15 @@ Queries /metrics and /v1/status per node (Maya also /api/savings), normalizes
 to a common schema and serves it at /api/all. The API keys stay here.
 Stdlib only.
 """
+import gzip
+import ipaddress
 import json
 import os
+import re
+import secrets
+import socket
 import sys
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -15,13 +21,167 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CFG_PATH = ROOT / "config.json"
+
+# Test run: --config <file> and/or --port <n>. Without --config the production config.json is used.
+CLI_CONFIG = None
+CLI_PORT = None
+for i, arg in enumerate(sys.argv):
+    if arg == "--config" and i + 1 < len(sys.argv):
+        CLI_CONFIG = Path(sys.argv[i + 1])
+    elif arg == "--port" and i + 1 < len(sys.argv):
+        try:
+            CLI_PORT = int(sys.argv[i + 1])
+        except ValueError:
+            raise SystemExit("--port needs a number")
+CFG_PATH = CLI_CONFIG or (ROOT / "config.json")
 if not CFG_PATH.exists():
     # New system: create the default config as a starting point (then adjust in the browser at /config)
-    CFG_PATH.write_text((ROOT / "config.default.json").read_text())
-    CFG_PATH.chmod(0o600)
+    if CLI_CONFIG is None:
+        CFG_PATH.write_text((ROOT / "config.default.json").read_text())
+        CFG_PATH.chmod(0o600)
     print("config.json was missing - created from config.default.json", flush=True)
 CFG = json.loads(CFG_PATH.read_text())
+
+# Error log in the config folder (rotates at 1 MB). Test runs with --config do not write into the repo.
+LOG_PATH = ROOT / "dashboard.log" if CLI_CONFIG is None else CFG_PATH.parent / "dashboard.log"
+LOG_LOCK = threading.Lock()      # ThreadingHTTPServer: log_error runs from several threads at once
+_LOG_FH = None                   # kept open, reopened after a rotation so writes never hit the renamed inode
+
+
+def log_error(msg):
+    """Append one line to the rotating error log. Never a secret or a full config payload.
+    Size check, rotation and append happen under one lock; the handle is reopened after a rotation."""
+    global _LOG_FH
+    try:
+        with LOG_LOCK:
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 1_000_000:
+                LOG_PATH.replace(LOG_PATH.with_name("dashboard.log.1"))
+                if _LOG_FH:
+                    _LOG_FH.close()
+                _LOG_FH = None
+            elif _LOG_FH and not LOG_PATH.exists():    # removed from outside (logrotate, rm): reopen
+                _LOG_FH.close()
+                _LOG_FH = None
+            if _LOG_FH is None:
+                _LOG_FH = open(LOG_PATH, "a")
+            _LOG_FH.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {msg}\n')
+            _LOG_FH.flush()
+    except Exception:
+        pass
+
+
+def host_key(value):
+    """Host part of a Host or Origin value: drop the scheme, strip the port, strip IPv6 brackets, lowercase."""
+    h = str(value or "").strip().lower()
+    if "://" in h:                             # Origin comes as http://host:port
+        h = h.split("://", 1)[1]
+    if h.startswith("["):                      # bracketed IPv6 literal: [::1]:8095
+        end = h.find("]")
+        return h[1:end] if end > 0 else h
+    # more than one colon without brackets = an IPv6 address, so anything after ":" is not a port
+    return h if h.count(":") > 1 else h.split(":", 1)[0]
+
+
+def local_host_names():
+    """Names and addresses of this machine, computed once at import.
+    getfqdn() is trusted only when it resolves to the configured bind address: the search domain it
+    appends comes from the resolver (resolv.conf/DHCP), so a bare FQDN is a name an attacker can own."""
+    names = {"localhost", "127.0.0.1", "::1"}
+    host = str(socket.gethostname() or "").strip().lower()
+    bind = str(CFG.get("host", "0.0.0.0")).strip().lower()
+    if host:
+        names.add(host)
+    try:
+        names.update(str(i).lower() for i in socket.gethostbyname_ex(host)[2])
+    except Exception as ex:
+        log_error(f"local_host_names: {type(ex).__name__}: {ex}")
+    if bind not in ("", "0.0.0.0", "::"):      # a specific bind address is allowed as well
+        names.add(bind)
+        fqdn = str(socket.getfqdn() or "").strip().lower()
+        if fqdn:                               # strict: only the FQDN that actually points at the bind address
+            try:
+                if bind in {str(i).lower() for i in socket.gethostbyname_ex(fqdn)[2]}:
+                    names.add(fqdn)
+            except Exception as ex:
+                log_error(f"local_host_names fqdn: {type(ex).__name__}: {ex}")
+    return names
+
+
+LOCAL_NAMES = local_host_names()
+ALLOWED_EXACT = set()
+ALLOWED_CIDRS = []
+
+
+def cidr_network(value):
+    """CIDR network from an allowed_hosts entry; bracketed IPv6 literals ([2001:db8::]/32) are accepted too."""
+    s = str(value).strip().lower()
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 0:
+            s = s[1:end] + s[end + 1:]
+    try:
+        return ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return None
+
+
+def clean_allowed_hosts(values):
+    """Normalize allowed_hosts (list of non-empty strings). CIDR networks stay networks,
+    everything else must be a plain hostname or IP. Returns (clean list, error or None)."""
+    if not isinstance(values, list):
+        return None, "list expected"
+    out = []
+    for e in values:
+        s = str(e).strip().lower()
+        if not s:
+            return None, "empty entry"
+        if cidr_network(s) is not None:
+            out.append(s)
+            continue
+        if re.fullmatch(r"[a-z0-9._-]+", host_key(s)):
+            out.append(s)
+        else:
+            return None, f'not a hostname/IP or CIDR: "{e}"'
+    return out, None
+
+
+def compile_allowed_hosts(values=None):
+    """Build the allow list: exact host strings plus CIDR networks. Recomputed when the config changes."""
+    global ALLOWED_EXACT, ALLOWED_CIDRS
+    exact, cidrs = set(), []
+    for e in (values if values is not None else (CFG.get("allowed_hosts") or [])):
+        s = str(e).strip().lower()
+        if not s:
+            continue
+        net = cidr_network(s)
+        if net is not None:
+            cidrs.append(net)
+            continue
+        exact.add(host_key(s))
+    ALLOWED_EXACT, ALLOWED_CIDRS = exact, cidrs
+    return exact
+
+
+ALLOWED_EXACT = compile_allowed_hosts()
+
+
+def host_allowed(value):
+    """True when the Host/Origin host is this machine, a local address, or an allowed_hosts entry."""
+    h = host_key(value)
+    if not h:
+        return False
+    if h in LOCAL_NAMES or h in ALLOWED_EXACT:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    for net in ALLOWED_CIDRS:
+        if net.version == ip.version and ip in net:     # an IP inside a configured CIDR
+            return True
+    return False
+
+
 CFG.pop("_comment", None)
 CFG.pop("_kommentar", None)
 
@@ -31,10 +191,6 @@ import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("engines", ROOT / "engines.py")
 engines = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(engines)
-
-
-import socket
-import threading
 
 
 I18N_DIR = ROOT / "i18n"
@@ -179,7 +335,7 @@ def probe(host, port):
         service = (st.get("service") or h.get("service") or "llm").lower()
         return {"host": host, "port": port, "url": base, "key": key, "service": service}
     return {"host": host, "port": port, "url": base, "key": None, "service": (h.get("service") or "llm").lower(),
-            "auth_error": "kein passender API-Key (config.json: keys / key_files)", "auth_code": "err.no_key"}
+            "auth_error": "no matching API key (config.json: keys / key_files)", "auth_code": "err.no_key"}
 
 
 DISC = {}            # host -> {"at": t, "servers": [...]}
@@ -384,6 +540,29 @@ def normalize(node, m, st, sav):
     }
 
 
+NODE_ERRORS = {}          # node id -> {"count": int, "at": unix ts}; reported as error_count / last_error_at
+NODE_ERR_LOCK = threading.Lock()
+
+
+def node_ok(node_id):
+    """Poll without an error: reset the per-node counter."""
+    with NODE_ERR_LOCK:
+        e = NODE_ERRORS.setdefault(node_id, {"count": 0, "at": 0})
+        e["count"] = 0
+    return {"error_count": 0, "last_error_at": None}
+
+
+def node_error(node_id, msg):
+    """Poll failed: count it and write one line to the error log (node id + message only, no secrets)."""
+    with NODE_ERR_LOCK:
+        e = NODE_ERRORS.setdefault(node_id, {"count": 0, "at": 0})
+        e["count"] += 1
+        e["at"] = time.time()
+        r = {"error_count": e["count"], "last_error_at": e["at"]}
+    log_error(f"node {node_id}: {msg}")
+    return r
+
+
 def collect(machine, srv):
     t0 = time.time()
     svc = (CFG.get("services") or {}).get(srv["service"], {})
@@ -394,12 +573,15 @@ def collect(machine, srv):
             "url": srv["url"], "key": srv["key"], "service": srv["service"]}
     pub = {k: v for k, v in node.items() if k not in ("url", "key")}
     if srv.get("auth_error"):
-        return {**pub, "online": False, "error": srv["auth_error"], "error_code": "err.no_key", "latency_ms": 0}
+        return {**pub, "online": False, "error": srv["auth_error"], "error_code": "err.no_key", "latency_ms": 0,
+                **node_error(node["id"], "no matching API key")}
     if srv.get("adapter"):
         try:
             d = {**engines.poll(srv, pub), **{k: pub[k] for k in ("machine", "port", "color", "service")}}
+            d.update(node_ok(node["id"]))
         except Exception as ex:
             d = {**pub, "online": False, "error": f"{type(ex).__name__}: {ex}"}
+            d.update(node_error(node["id"], f"{type(ex).__name__}: {ex}"))
         d["latency_ms"] = round((time.time() - t0) * 1000)
         return d
     try:
@@ -411,11 +593,14 @@ def collect(machine, srv):
             try:
                 sav = fv.result()
                 sav = sav if isinstance(sav, dict) and "usd" in sav else None
-            except Exception:
+            except Exception as ex:
                 sav = None
+                log_error(f'node {node["id"]}: /api/savings {type(ex).__name__}: {ex}')
         d = {**normalize(pub, m, st, sav), **{k: pub[k] for k in ("machine", "port", "color", "service")}}
+        d.update(node_ok(node["id"]))
     except Exception as ex:
         d = {**pub, "online": False, "error": f"{type(ex).__name__}: {ex}"}
+        d.update(node_error(node["id"], f"{type(ex).__name__}: {ex}"))
     d["latency_ms"] = round((time.time() - t0) * 1000)
     return d
 
@@ -425,13 +610,15 @@ def collect_machine(machine):
     if not servers or not all(_alive(s) for s in servers):
         servers = discover(machine, force=True)
     if not servers:
-        return [{"id": "none@" + machine["host"], "name": machine.get("name"), "machine": machine.get("name"),
-                 "role": machine.get("role"), "host": machine["host"], "color": "#9d9daa", "ui": None,
-                 "online": False, "latency_ms": 0,
-                 "error": (f'kein LLM-Server gefunden (Ports {CFG.get("scan_ports", "8080-8099")})'
-                           if private_host(machine["host"]) else "keine private LAN-/Tailscale-Adresse – nicht abgefragt"),
-                 "error_code": "err.no_server" if private_host(machine["host"]) else "err.not_private",
-                 "error_params": {"ports": CFG.get("scan_ports", "8080-8099")}}]
+        d = {"id": "none@" + machine["host"], "name": machine.get("name"), "machine": machine.get("name"),
+             "role": machine.get("role"), "host": machine["host"], "color": "#9d9daa", "ui": None,
+             "online": False, "latency_ms": 0,
+             "error": (f'no LLM server found (ports {CFG.get("scan_ports", "8080-8099")})'
+                       if private_host(machine["host"]) else "not a private LAN/Tailscale address - not queried"),
+             "error_code": "err.no_server" if private_host(machine["host"]) else "err.not_private",
+             "error_params": {"ports": CFG.get("scan_ports", "8080-8099")}}
+        d.update(node_error(d["id"], d["error"]))
+        return [d]
     with ThreadPoolExecutor(len(servers)) as ex:
         out = list(ex.map(lambda s: collect(machine, s), servers))
     fill_hardware(machine, out)
@@ -616,6 +803,7 @@ def miner_refresh(host):
                 if r.stdout.strip().startswith("T"):
                     st.update(running=False, paused=True)
         except Exception as ex:
+            log_error(f"miner {host}: {type(ex).__name__}: {ex}")
             st = {"available": False, "note": f"{type(ex).__name__}: {ex}"}
     st["at"] = time.time()
     with MINER_LOCK:
@@ -639,8 +827,16 @@ def miner_status():
 
 def miner_action(host, action):
     cfg = (CFG.get("miners") or {}).get(host)
-    if not cfg or action not in ("start", "stop"):
+    if not cfg or action not in ("start", "stop", "status"):
         return False, M("srv.unknown_miner")
+    # 'paused' is a real state here: the miner process can be frozen by SIGSTOP while the unit is
+    # still active. gate needs to tell that apart from 'stopped', so it is reported explicitly.
+    def st():
+        with MINER_LOCK:
+            return dict(MINER.get(host, {}))
+    if action == "status":                       # read-only: never a state change, always 200
+        miner_refresh(host)
+        return True, st()
     if cfg.get("enabled") is False:
         return False, cfg.get("note") or M("miner.disabled")
     with MINER_LOCK:
@@ -649,6 +845,7 @@ def miner_action(host, action):
         rc, out = _miner_run(host, cfg, action)
     except Exception as ex:
         rc, out = 1, str(ex)
+        log_error(f"miner {host} {action}: {type(ex).__name__}: {ex}")
     want = action == "start"
     for _ in range(15 if want else 6):                       # up to 30 s (start) or 12 s (stop)
         time.sleep(2)
@@ -658,8 +855,9 @@ def miner_action(host, action):
                 break
     with MINER_LOCK:
         MINER[host]["pending"] = None
-        st = dict(MINER[host])
-    ok = st.get("running") == (action == "start")
+    ok = st().get("running") == (action == "start")
+    if not ok:
+        log_error(f"miner {host} {action} failed: rc={rc} {out.strip()[-200:]}")
     return ok, ("" if ok else f"rc={rc} {out.strip()[-300:]}")
 
 
@@ -735,6 +933,7 @@ def public_config():
     c["keys"] = [{"index": i, "mask": mask(k)} for i, k in enumerate(CFG.get("keys") or [])]
     c.pop("auth", None)
     c.pop("miners", None)
+    c["allowed_hosts"] = list(CFG.get("allowed_hosts") or [])
     # all known third-party engines with default ports (for the config step "Other engines")
     c["engine_catalog"] = [{"id": k, "name": engines.DEFAULTS[k][0], "ports": engines.PORTS[k]} for k in engines.ORDER]
     c.setdefault("engines", {})
@@ -793,7 +992,8 @@ def import_config(data, allow_privileged):
         return False, [M("srv.no_config")], []
     notes = []
     new = {k: data.get(k, CFG.get(k)) for k in ("port", "host", "timeout_s", "poll_s", "rediscover_s",
-                                                  "scan_ports", "key_files", "machines", "services", "engines")}
+                                                  "scan_ports", "key_files", "machines", "services", "engines",
+                                                  "allowed_hosts")}
     imp_keys = [k for k in data.get("keys") or [] if isinstance(k, str) and k.strip()]
     if imp_keys:
         new["keys"] = [{"value": k} for k in imp_keys]
@@ -843,6 +1043,9 @@ def apply_config(new, miners=None):
             err.append(M("srv.port_range"))
     except Exception:
         err.append(M("srv.port_invalid"))
+    hosts, herr = clean_allowed_hosts(new.get("allowed_hosts", CFG.get("allowed_hosts") or []))
+    if herr:
+        err.append(M("srv.allowed_hosts", e=herr))
     keys = []
     for k in new.get("keys") or []:
         if isinstance(k, dict) and "keep" in k and 0 <= int(k["keep"]) < len(CFG.get("keys") or []):
@@ -863,6 +1066,7 @@ def apply_config(new, miners=None):
            "poll_s": max(1, min(60, float(new.get("poll_s", CFG.get("poll_s", 2))))),
            "rediscover_s": max(5, min(3600, int(new.get("rediscover_s", CFG.get("rediscover_s", 30))))),
            "scan_ports": ports, "keys": keys, "engines": eng,
+           "allowed_hosts": hosts,
            "key_files": [str(f).strip() for f in new.get("key_files") or [] if str(f).strip()],
            "machines": machines, "services": services,
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
@@ -879,9 +1083,28 @@ def apply_config(new, miners=None):
     tmp.chmod(0o600)
     tmp.replace(path)
     CFG.clear(); CFG.update(cfg)
+    compile_allowed_hosts(CFG.get("allowed_hosts") or [])      # the allow list is live from now on
     with DISC_LOCK:
         DISC.clear()
     return True, ([M("srv.restart")] if restart else [])
+
+
+# ---------------------------------------------------------------- Custom backgrounds (stored on the server)
+BG_DIR = ROOT / "backgrounds"                                          # created on demand
+BG_RE = re.compile(r"^bg-[0-9a-f]{12}\.(png|jpg|webp)$")              # server-generated names only
+BG_MAX = 8 << 20                                                       # 8 MB per upload
+BG_TYPE = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+
+
+def sniff_image(data):
+    """Type from the magic bytes only: PNG, JPEG, WebP. The extension follows the content, not the client."""
+    if data[:4] == b"\x89PNG":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 class H(BaseHTTPRequestHandler):
@@ -906,6 +1129,7 @@ class H(BaseHTTPRequestHandler):
         chrome = shutil.which("google-chrome") or shutil.which("chromium")
         node = shutil.which("node")
         if not chrome or not node:
+            log_error("screenshot: chrome or node missing")
             return self._send(500, T(self._lang(), "srv.shot_missing").encode(), "text/plain; charset=utf-8")
         with SHOT_LOCK, tempfile.TemporaryDirectory(prefix="cd-shot-") as tmp:
             out = Path(tmp) / "shot.png"
@@ -914,8 +1138,13 @@ class H(BaseHTTPRequestHandler):
                 r = subprocess.run([node, str(ROOT / "bin" / "shot.mjs"), url, str(w), str(dpr), str(mobile), str(out)],
                                    capture_output=True, text=True, timeout=90, env={**os.environ, "CHROME": chrome})
             except subprocess.TimeoutExpired:
+                log_error("screenshot: timeout")
                 return self._send(504, T(self._lang(), "srv.shot_timeout").encode(), "text/plain; charset=utf-8")
+            except Exception as ex:
+                log_error(f"screenshot: {type(ex).__name__}: {ex}")
+                return self._send(500, T(self._lang(), "srv.shot_failed", e=str(ex)).encode(), "text/plain; charset=utf-8")
             if r.returncode or not out.is_file():
+                log_error(f"screenshot failed: rc={r.returncode} {(r.stderr or '').strip()[-200:]}")
                 return self._send(500, T(self._lang(), "srv.shot_failed", e=r.stderr[-300:]).encode(), "text/plain; charset=utf-8")
             body = out.read_bytes()
         self.send_response(200)
@@ -926,10 +1155,13 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, extra=None):
+        extra = extra or {}
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", extra.pop("Cache-Control", "no-cache"))
+        for k, v in extra.items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -937,7 +1169,7 @@ class H(BaseHTTPRequestHandler):
     def _log_cfg(self, what, ok):
         try:
             with open(ROOT / "config-changes.log", "a") as f:
-                f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {what} ok={ok} von={self._client()}'
+                f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {what} ok={ok} from={self._client()}'
                         f'{" (Tunnel)" if self._via_tunnel() else ""} {self.headers.get("User-Agent", "")[:80]}\n')
         except Exception:
             pass
@@ -959,14 +1191,40 @@ class H(BaseHTTPRequestHandler):
             return T(self._lang(), x[0], **x[1])
         return str(x)
 
-    def _json(self, code, obj):
+    def _accepts_gzip(self):
+        """RFC 9110 12.5.3: gzip listed with q > 0 (an explicit gzip entry beats *); q=0 means "not acceptable"."""
+        qs = {}
+        for part in (self.headers.get("Accept-Encoding") or "").split(","):
+            coding, *params = [x.strip() for x in part.split(";")]
+            coding = "gzip" if coding.lower() == "x-gzip" else coding.lower()
+            q = 1.0
+            for prm in params:
+                k, _, v = prm.partition("=")
+                if k.strip().lower() == "q":
+                    try:
+                        q = float(v)
+                    except ValueError:
+                        q = 0.0
+            qs[coding] = q
+        return qs.get("gzip", qs.get("*", 0.0)) > 0
+
+    def _json(self, code, obj, compress=False):
         if isinstance(obj, dict):   # messages (key + params) into the client's language
             for k in ("errors", "notes"):
                 if isinstance(obj.get(k), list):
                     obj[k] = [self._tr(x) for x in obj[k]]
             if isinstance(obj.get("error"), (tuple, list)):
                 obj["error"] = self._tr(obj["error"])
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        # gzip only where the client asked for it and only where it pays off (the /api/all call site);
+        # q=0 means "do not use this encoding", so a plain substring match would be RFC-wrong
+        if compress:
+            headers = {"Vary": "Accept-Encoding"}
+            if len(body) > 2048 and self._accepts_gzip():
+                body = gzip.compress(body)
+                headers["Content-Encoding"] = "gzip"
+            return self._send(code, body, "application/json; charset=utf-8", headers)
+        self._send(code, body, "application/json; charset=utf-8")
 
     # --- Login
     def _client(self):
@@ -974,6 +1232,30 @@ class H(BaseHTTPRequestHandler):
 
     def _via_tunnel(self):
         return bool(self.headers.get("Cf-Ray") or self.headers.get("Cf-Connecting-IP"))
+
+    def _host_allowed(self, host_header):
+        """(a) tunnel requests are never host-checked, (b) this machine, (c) an allowed_hosts entry."""
+        return self._via_tunnel() or host_allowed(host_header)
+
+    def _deny_host(self, key):
+        """421 Misdirected Request: Host or Origin is not this machine (DNS rebinding protection)."""
+        log_error(f'421 {key}: host={self.headers.get("Host", "")} origin={self.headers.get("Origin", "")}'
+                  f' from={self._client()}')
+        # both shapes: index.html/fetch callers read "error", config.html reads the "errors" list
+        return self._json(421, {"ok": False, "error": M(key), "errors": [M(key)]})
+
+    def _multipart_file(self, limit):
+        """The single file field of a multipart/form-data body (stdlib parsing, no cgi module)."""
+        m = re.search(r'boundary="?([^";]+)"?', self.headers.get("Content-Type") or "")
+        if not m:
+            return None
+        raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), limit))
+        bound = ("--" + m.group(1)).encode()
+        for part in raw.split(bound):
+            head, _, data = part.partition(b"\r\n\r\n")
+            if b'name="file"' in head:
+                return data[:-2] if data.endswith(b"\r\n") else data
+        return None
 
     def _need_login(self):
         a = CFG.get("auth")
@@ -1028,6 +1310,8 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if not self._host_allowed(self.headers.get("Host", "")):
+            return self._deny_host("srv.host_denied")
         p, _, q = self.path.partition("?")
         if p == "/login":
             return self._login_page()
@@ -1049,16 +1333,26 @@ class H(BaseHTTPRequestHandler):
             if _re.fullmatch(r"[a-z]{2}(-[A-Z]{2})?", code) and f.is_file():
                 return self._send(200, f.read_bytes(), "application/json; charset=utf-8")
             return self._send(404, b"not found", "text/plain")
+        if p.startswith("/bg/"):
+            # Names are generated by the server, so the strict pattern is the whole path check - no user path is joined
+            name = p[4:]
+            f = BG_DIR / name if BG_RE.fullmatch(name) else None
+            if not f or not f.is_file():
+                return self._send(404, b"not found", "text/plain")
+            return self._send(200, f.read_bytes(), BG_TYPE[name.rsplit(".", 1)[1]],
+                              {"Cache-Control": "public, max-age=86400"})
         if self._need_login():
             return self._deny(p)
         if p == "/api/screenshot":
             return self._screenshot(q)
+        if p == "/api/bg":
+            return self._json(200, sorted(n.name for n in BG_DIR.glob("*") if BG_RE.fullmatch(n.name)))
         if p == "/api/all":
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)
             d["miners"] = miner_status()
             d["remote"] = self._via_tunnel()
-            self._json(200, d)
+            self._json(200, d, compress=True)
         elif p == "/api/config":
             self._json(200, public_config())
         elif p == "/api/config/export":
@@ -1082,20 +1376,53 @@ class H(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
-        if self.path.split("?")[0] == "/login":
+        if not self._host_allowed(self.headers.get("Host", "")):
+            return self._deny_host("srv.host_denied")
+        p = self.path.split("?")[0]
+        if p == "/login":
             return self._login_post()
         if self._need_login():
-            return self._deny(self.path.split("?")[0])
-        # CSRF: only from this page (reject foreign origins; curl without Origin is ok)
+            return self._deny(p)
+        # CSRF: only from this page (reject foreign origins; curl without Origin is ok).
+        # The Origin host must also pass the allow list, so a rebound name fails even when Host equals it.
         origin = self.headers.get("Origin")
-        if origin and origin.split("://", 1)[-1] != self.headers.get("Host", ""):
-            return self._json(403, {"ok": False, "errors": [M("srv.foreign_origin")]})
+        if origin and (origin.split("://", 1)[-1] != self.headers.get("Host", "") or not self._host_allowed(origin)):
+            return self._deny_host("srv.foreign_origin")
+        if p == "/api/bg":            # multipart upload, so no JSON body is read here
+            if int(self.headers.get("Content-Length") or 0) > BG_MAX:
+                return self._json(400, {"ok": False, "errors": [M("srv.bg_too_large")]})
+            data = self._multipart_file(BG_MAX)
+            if data is None:
+                return self._json(400, {"ok": False, "errors": [M("srv.bg_no_file")]})
+            kind = sniff_image(data)
+            if not kind:
+                return self._json(400, {"ok": False, "errors": [M("srv.bg_type")]})
+            name = f"bg-{secrets.token_hex(6)}.{kind}"      # server-generated name, never the client's
+            try:
+                BG_DIR.mkdir(exist_ok=True)
+                (BG_DIR / name).write_bytes(data)
+            except Exception as ex:
+                log_error(f"bg upload: {type(ex).__name__}: {ex}")
+                return self._json(500, {"ok": False, "errors": [M("srv.bg_write")]})
+            return self._json(200, {"ok": True, "name": name})
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
         except Exception:
             return self._json(400, {"ok": False, "errors": [M("srv.no_json")]})
-        p = self.path.split("?")[0]
+        if p == "/api/bg/delete":
+            name = str(body.get("name", ""))
+            if not BG_RE.fullmatch(name):
+                return self._json(400, {"ok": False, "errors": [M("srv.bg_name")]})
+            f = BG_DIR / name
+            if not f.is_file():
+                return self._json(404, {"ok": False, "errors": [M("srv.bg_missing")]})
+            try:
+                f.unlink()
+            except Exception as ex:
+                log_error(f"bg delete: {type(ex).__name__}: {ex}")
+                return self._json(500, {"ok": False, "errors": [M("srv.bg_write")]})
+            return self._json(200, {"ok": True, "name": name})
         if p == "/api/config":
             if body.get("rev") and body["rev"] != config_rev():
                 return self._json(409, {"ok": False, "errors": [M("srv.stale")], "config": public_config()})
@@ -1110,15 +1437,20 @@ class H(BaseHTTPRequestHandler):
                                                    "config": public_config()})
         if p == "/api/miner":
             host, action = str(body.get("host", "")), str(body.get("action", ""))
-            ok, err = miner_action(host, action)
-            err = self._tr(err) if isinstance(err, tuple) else err
-            try:
-                with open(ROOT / "miner-actions.log", "a") as f:
-                    f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {action} {host} ok={ok} von={self._client()}'
-                            f'{" (Tunnel)" if self._via_tunnel() else ""} {err[:120]}\n')
-            except Exception:
-                pass
-            return self._json(200 if ok else 500, {"ok": ok, "error": err, "miners": miner_status()})
+            ok, res = miner_action(host, action)
+            err = self._tr(res) if isinstance(res, tuple) else ("" if isinstance(res, dict) else res)
+            payload = {"ok": ok, "error": err, "miners": miner_status()}
+            if isinstance(res, dict):
+                payload["miner"] = res
+            # status is a read-only poll: log it only when it fails, so the log keeps actions, not polling
+            if action != "status" or not ok:
+                try:
+                    with open(ROOT / "miner-actions.log", "a") as f:
+                        f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {action} {host} ok={ok} from={self._client()}'
+                                f'{" (Tunnel)" if self._via_tunnel() else ""} {err[:120]}\n')
+                except Exception:
+                    pass
+            return self._json(200 if ok else 500, payload)
         if p == "/api/discover":
             host = str(body.get("host", "")).strip()
             if not host:
@@ -1132,8 +1464,9 @@ class H(BaseHTTPRequestHandler):
             srv = discover(m, force=True)
             return self._json(200, {"ok": True, "host": host, "ms": round((time.time() - t0) * 1000),
                                     "servers": [{"port": s["port"], "service": s["service"],
-                                                 "auth": "fehlt" if s.get("auth_error") else
-                                                 ("ohne Key" if not s["key"] else mask(s["key"])),
+                                                 # language-independent API: no display text here, the client
+                                                 # renders i18n from auth_state. key_mask stays for other clients.
+                                                 "auth": mask(s["key"]) if s.get("key") else None,
                                                  "auth_state": "missing" if s.get("auth_error") else ("none" if not s["key"] else "ok"),
                                                  "key_mask": mask(s["key"]) if s.get("key") else None,
                                                  "error": s.get("auth_error")} for s in srv]})
@@ -1164,6 +1497,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--set-password":
         set_password(sys.argv[2])
         raise SystemExit(0)
-    srv = ThreadingHTTPServer((CFG.get("host", "0.0.0.0"), CFG.get("port", 8095)), H)
-    print(f"cluster-dashboard on :{CFG.get('port', 8095)}", flush=True)
+    srv = ThreadingHTTPServer((CFG.get("host", "0.0.0.0"), CLI_PORT or CFG.get("port", 8095)), H)
+    print(f"cluster-dashboard on :{CLI_PORT or CFG.get('port', 8095)}", flush=True)
     srv.serve_forever()

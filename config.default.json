@@ -2,6 +2,7 @@
   "_comment": "Default configuration. On first start without config.json this file is copied. Then add machines, keys and engines in the browser under /config. Login for the tunnel: python3 server.py --set-password USER",
   "port": 8095,
   "host": "0.0.0.0",
+  "allowed_hosts": [],
   "timeout_s": 4.0,
   "poll_s": 2.0,
   "scan_ports": "8080-8099",

@@ -83,6 +83,26 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
   </section>
 
   <section class="card">
+    <h2 data-i18n="cfg.bg"></h2>
+    <p class="hint" data-i18n-html="cfg.bg_hint"></p>
+    <p class="hint" id="bgMode"></p>
+    <table><thead><tr><th style="width:35%" data-i18n="cfg.bg_th_name"></th><th style="width:20%" data-i18n="cfg.bg_th_kind"></th><th></th></tr></thead><tbody id="bgs"></tbody></table>
+    <div class="row-actions"><button id="addBg" data-i18n="cfg.bg_add"></button><button id="addBgGrad" data-i18n="cfg.bg_add_grad"></button></div>
+    <input type="file" id="bgFile" accept="image/*" hidden>
+    <div id="gradEd" hidden>
+      <div class="grid2">
+        <div><label data-i18n="cfg.bg_grad_name"></label><input id="gN" placeholder="" data-i18n-ph="cfg.bg_grad_ph"></div>
+        <div><label data-i18n="cfg.bg_grad_c1"></label><input type="color" id="gC1" value="#ff2d95"></div>
+        <div><label data-i18n="cfg.bg_grad_c2"></label><input type="color" id="gC2" value="#8b7cff"></div>
+        <div><label data-i18n="cfg.bg_grad_c3"></label><input type="color" id="gC3" value="#120a24"></div>
+        <div><label data-i18n="cfg.bg_grad_angle"></label><input id="gA" type="number" min="-180" max="180" value="135"></div>
+        <div><label>&nbsp;</label><div class="row-actions" style="margin-top:0"><button id="gPrev" data-i18n="cfg.bg_preview"></button><button class="primary" id="gSave" data-i18n="cfg.bg_grad_save"></button></div></div>
+      </div>
+      <div id="gSwatch" style="height:48px;border-radius:8px;margin-top:8px;border:1px solid var(--line2)"></div>
+    </div>
+  </section>
+
+  <section class="card">
     <h2 data-i18n="cfg.query"></h2>
     <div class="grid2">
       <div><label data-i18n="cfg.l_ports"></label><input class="mono" id="scan_ports" placeholder="8080-8099,1234"></div>
@@ -156,7 +176,7 @@ async function scan(tr){
   out.textContent=t("cfg.searching");
   try{const [ok,d]=await post("api/discover",{host});
     if(!ok){out.innerHTML=`<span class="bad">${esc((d.errors||[]).join(", "))}</span>`;return;}
-    out.innerHTML=d.servers.length?d.servers.map(s=>`<span class="${s.error?"bad":"ok"}">${esc(s.service)}</span> :${s.port} · ${t("cfg.key",{v:esc(s.auth_state==="ok"?s.key_mask:s.auth_state?t("cfg.auth_"+s.auth_state):s.auth)})}`).join("<br>")+` <span style="color:var(--muted)">(${d.ms} ms)</span>`
+    out.innerHTML=d.servers.length?d.servers.map(s=>`<span class="${s.error?"bad":"ok"}">${esc(s.service)}</span> :${s.port} · ${t("cfg.key",{v:esc(s.auth_state==="ok"?s.auth:s.auth_state?t("cfg.auth_"+s.auth_state):"—")})}`).join("<br>")+` <span style="color:var(--muted)">(${d.ms} ms)</span>`
       :`<span class="bad">${t("cfg.nothing")}</span> <span style="color:var(--muted)">(${d.ms} ms)</span>`;
   }catch(e){out.innerHTML=`<span class="bad">${esc(e)}</span>`;}
 }
@@ -183,8 +203,97 @@ $("#addS").onclick=()=>sRow();
 $("#addK").onclick=()=>kRow();
 $("#addF").onclick=()=>fRow();
 $("#scanAll").onclick=async()=>{ if(!await save()) return; for(const tr of $("#machines").children) scan(tr); };
+
+// ---- Backgrounds (F1): server mode via api/bg (endpoints by S1) or local fallback in cd_bg ----
+let bgServer=null,bgSrv=[];               // bgServer: null=unknown, true/false; 200/401/403 = exists
+function bgList(){try{return JSON.parse(localStorage.getItem("cd_bg")||"[]")}catch(e){return[]}}
+function bgWrite(list){try{localStorage.setItem("cd_bg",JSON.stringify(list));return true}
+  catch(e){msg(e&&/quota/i.test(e.name||"")?t("cfg.bg_quota"):t("cfg.error",{e:e.message||e}),false);return false}}
+async function bgProbe(){                 // 404/error → local fallback (phones without upload)
+  try{const r=await fetch("api/bg");bgServer=[200,401,403].includes(r.status);
+    if(bgServer&&r.status===200)try{const d=await r.json();bgSrv=Array.isArray(d)?d:[]}catch(e){bgSrv=[]}   // same array guard as index.html
+  }catch(e){bgServer=false;}
+  renderBg();
+}
+// same shape index.html accepts; the editor builds the string, so nothing else can get stored
+const bgGradRe=/^linear-gradient\(-?\d+deg(, ?#[0-9a-f]{6}){2,3}\)\s*$/;
+function renderBg(){
+  $("#bgMode").textContent=bgServer==null?t("cfg.bg_mode_probe"):bgServer?t("cfg.bg_mode_srv"):t("cfg.bg_mode_loc");
+  const tb=$("#bgs");tb.textContent="";
+  if(bgServer&&Array.isArray(bgSrv))bgSrv.filter(n=>typeof n==="string").forEach(n=>{   // server entries: rename is server-side only
+    const label=String(n).replace(/^bg-/,"").replace(/\.[a-z0-9]+$/i,"");
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td>${esc(label)}</td><td>${t("cfg.bg_kind_img")}</td><td style="width:1%;white-space:nowrap"><button class="x" data-a="use">${t("cfg.bg_use")}</button><button class="x" data-a="del">${t("cfg.bg_delete")}</button></td>`;
+    tr.querySelector('[data-a=use]').onclick=()=>{try{localStorage.setItem("cd_theme","srv:"+n)}catch(e){msg(t("cfg.bg_quota"),false);return;}
+      msg(t("cfg.bg_used",{name:label}),true);};
+    tr.querySelector('[data-a=del]').onclick=async()=>{try{
+      const r=await fetch("api/bg/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:n})});
+      if(r.status===401){location.href="login";return;} if(!r.ok)throw new Error(r.status);
+    }catch(e){msg(t("cfg.bg_del_fail",{e:e.message||e}),false);return;}
+      msg(t("cfg.bg_deleted",{name:label}),true);bgProbe();};
+    tb.append(tr);});
+  bgList().forEach(e=>{if(!e||e.id==null||!e.name||!e.data)return;      // local entries: image or gradient
+    const key="loc:"+e.id,grad=e.kind==="grad";
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td>${esc(e.name)}</td><td>${t(grad?"cfg.bg_kind_grad":"cfg.bg_kind_img")}</td><td style="width:1%;white-space:nowrap"><button class="x" data-a="use">${t("cfg.bg_use")}</button><button class="x" data-a="ren">${t("cfg.bg_rename")}</button><button class="x" data-a="del">${t("cfg.bg_delete")}</button></td>`;
+    tr.querySelector('[data-a=use]').onclick=()=>{try{localStorage.setItem("cd_theme",key)}catch(err){msg(t("cfg.bg_quota"),false);return;}
+      msg(t("cfg.bg_used",{name:e.name}),true);};
+    tr.querySelector('[data-a=ren]').onclick=()=>{const nn=prompt(t("cfg.bg_rename"),e.name);if(!nn||nn===e.name)return;
+      if(bgWrite(bgList().map(x=>x&&x.id===e.id?{...x,name:nn}:x))){e.name=nn;renderBg();msg(t("cfg.bg_renamed",{name:nn}),true);}};
+    tr.querySelector('[data-a=del]').onclick=()=>{if(bgWrite(bgList().filter(x=>!x||x.id!==e.id))){msg(t("cfg.bg_deleted",{name:e.name}),true);renderBg();}};
+    tb.append(tr);});
+}
+$("#addBg").onclick=()=>$("#bgFile").click();
+$("#bgFile").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;
+  if(!/\.(png|jpe?g|webp)$/i.test(f.name)){msg(t("cfg.bg_bad_type"),false);return;}   // same types the canvas pipeline produces
+  let url;try{url=await new Promise((res,rej)=>{const fr=new FileReader();fr.onload=()=>res(fr.result);fr.onerror=()=>rej(fr.error);fr.readAsDataURL(f);});}
+  catch(err){msg(t("cfg.bg_read_fail",{e:err&&err.message||err}),false);return;}
+  let img;try{img=await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=()=>rej(new Error("decode"));i.src=url;});}
+  catch(err){msg(t("cfg.bg_read_fail",{e:"decode"}),false);return;}
+  const w0=img.naturalWidth||img.width,h0=img.naturalHeight||img.height;      // shrink to ≤1920 px wide
+  const w=Math.min(w0,1920),h=Math.max(1,Math.round(h0*(w/w0)));
+  const c=document.createElement("canvas");c.width=w;c.height=h;c.getContext("2d").drawImage(img,0,0,w,h);
+  let out=null;for(const [ty,q] of [["image/webp",.82],["image/webp",.6],["image/jpeg",.82],["image/jpeg",.6],["image/jpeg",.45]]){
+    const d=c.toDataURL(ty,q);if(!d.startsWith("data:"+ty))continue;          // browser may ignore the type
+    if(d.length*0.75<=1.5e6){out=d;break;}}                                   // data-URL bytes ≈ len*0.75
+  if(!out){msg(t("cfg.bg_too_big"),false);return;}
+  const name=(f.name.replace(/\.[a-z0-9]+$/i,"")||"bg").slice(0,60);
+  if(bgServer){try{                                                           // multipart/form-data, field "file"
+      const blob=await (await fetch(out)).blob(),fd=new FormData();              // the canvas pipeline produced webp/jpeg
+      const ext=out.startsWith("data:image/webp")?"webp":out.startsWith("data:image/jpeg")?"jpg":"png";
+      fd.append("file",blob,name+"."+ext);
+      const r=await fetch("api/bg",{method:"POST",body:fd});
+      if(r.status===401){location.href="login";return;} if(!r.ok)throw new Error(r.status);
+      const d=await r.json();
+      msg(t("cfg.bg_added",{name:d.name||name}),true);bgProbe();
+    }catch(err){msg(t("cfg.bg_up_fail",{e:err.message||err}),false);}
+    return;}
+  const list=bgList(),id=list.reduce((m,x)=>Math.max(m,+x.id||0),0)+1;        // local fallback: data URL in cd_bg
+  list.push({id,name,data:out});
+  if(bgWrite(list)){msg(t("cfg.bg_added",{name}),true);renderBg();}
+};
+// gradient editor: gradients are per-device look, so they always stay in cd_bg (local)
+function gradCss(){
+  const a=Math.max(-180,Math.min(180,Math.round(+$("#gA").value||0)));
+  return `linear-gradient(${a}deg, ${$("#gC1").value}, ${$("#gC2").value}, ${$("#gC3").value})`;
+}
+$("#addBgGrad").onclick=()=>{const ed=$("#gradEd");ed.hidden=!ed.hidden;$("#gSwatch").style.background=gradCss();};
+["gC1","gC2","gC3","gA"].forEach(id=>$("#"+id).addEventListener("input",()=>$("#gSwatch").style.background=gradCss()));
+$("#gPrev").onclick=()=>{                       // preview = apply only a gradient the validator accepts
+  const css=gradCss();
+  if(!bgGradRe.test(css)){msg(t("cfg.bg_grad_bad"),false);return;}
+  $("#gSwatch").style.background=css;
+};
+$("#gSave").onclick=()=>{
+  const css=gradCss(),name=$("#gN").value.trim()||t("cfg.bg_grad_def");
+  if(!bgGradRe.test(css)){msg(t("cfg.bg_grad_bad"),false);return;}
+  const list=bgList(),id=list.reduce((m,x)=>Math.max(m,+x.id||0),0)+1;
+  list.push({id,name,kind:"grad",data:css});
+  if(bgWrite(list)){$("#gSwatch").style.background="";$("#gradEd").hidden=true;msg(t("cfg.bg_added",{name}),true);renderBg();}
+};
+
 $("#bLang").onclick=()=>i18nNext();   // i18nApply also translates the table rows, inputs are kept
-i18nInit().then(()=>fetch("api/config")).then(r=>{if(r.status===401){location.href="login";throw "login"}return r.json()}).then(c=>{fill(c);for(const tr of $("#machines").children) scan(tr);});
+i18nInit().then(()=>{bgProbe();return fetch("api/config")}).then(r=>{if(r.status===401){location.href="login";throw "login"}return r.json()}).then(c=>{fill(c);for(const tr of $("#machines").children) scan(tr);});
 </script>
 </body>
 </html>

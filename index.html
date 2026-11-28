@@ -180,19 +180,24 @@ body.th-grad::before,body.th-img::before{background:
 #vice{display:none;position:fixed;inset:0;z-index:-1;pointer-events:none}
 #vice svg{width:100%;height:100%}
 body.th-img #vice{display:block}
-body.th-grad,body.th-img{background:#120a24}
+body.th-grad,body.th-img,body.th-cus{background:#120a24}
+/* custom background overlay (F1): image (data URL or bg/<name>) or a validated gradient string;
+   reuses the th-img glass rules, the built-in ::before gradient does not apply to th-cus */
+#cusbgbg{display:none;position:fixed;inset:0;z-index:-2;pointer-events:none}
+body.th-cus #cusbgbg{display:block}
 /* Frosted glass */
-body.th-grad,body.th-img{--card:rgba(255,255,255,.07);--inset:rgba(255,255,255,.05);--fill:rgba(255,255,255,.09);--track:rgba(255,255,255,.12);
+body.th-grad,body.th-img,body.th-cus{--card:rgba(255,255,255,.07);--inset:rgba(255,255,255,.05);--fill:rgba(255,255,255,.09);--track:rgba(255,255,255,.12);
   --line:rgba(255,255,255,.14);--line2:rgba(255,255,255,.22);--side:rgba(20,8,36,.35)}
-body.th-grad .card,body.th-img .card{background:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.03) 60%),rgba(16,5,32,.5);
+body.th-grad .card,body.th-img .card,body.th-cus .card{background:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.03) 60%),rgba(16,5,32,.5);
   backdrop-filter:blur(22px) saturate(1.3) brightness(.8);-webkit-backdrop-filter:blur(22px) saturate(1.3) brightness(.8);
   border:1px solid rgba(255,255,255,.16);box-shadow:0 8px 32px rgba(10,0,30,.35),inset 0 1px 0 rgba(255,255,255,.12)}
-body.th-grad header,body.th-img header{background:linear-gradient(rgba(255,255,255,.06),rgba(255,255,255,.03)),rgba(16,6,30,.5);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);border-bottom:1px solid rgba(255,255,255,.14)}
-body.th-grad button,body.th-img button{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);backdrop-filter:blur(8px)}
-body.th-grad table th,body.th-img table th{background:transparent}
+body.th-grad header,body.th-img header,body.th-cus header{background:linear-gradient(rgba(255,255,255,.06),rgba(255,255,255,.03)),rgba(16,6,30,.5);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);border-bottom:1px solid rgba(255,255,255,.14)}
+body.th-grad button,body.th-img button,body.th-cus button{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);backdrop-filter:blur(8px)}
+body.th-grad table th,body.th-img table th,body.th-cus table th{background:transparent}
 </style>
 </head>
 <body>
+<div id="cusbgbg"></div>
 <div id="vice"><svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMax slice" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="vSun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe27a"/><stop offset=".5" stop-color="#ff7a3d"/><stop offset="1" stop-color="#ff2d95"/></linearGradient>
@@ -275,7 +280,7 @@ function minerBox(host){
   const pend=m.pending, on=pend?pend==="start":!!m.running;
   const info=!m.available?esc(m.note_code?t(m.note_code):m.note||t("miner.na")):pend?(pend==="start"?t("miner.starting"):t("miner.stopping")):m.running?
     `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:m.paused?t("miner.paused"):t("miner.off");
-  return `<div class="miner"><span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" onclick="minerToggle('${esc(host)}',${on?"'stop'":"'start'"},this)"></button></div>`;
+  return `<div class="miner"><span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
 }
 async function minerToggle(host,action,btn){
   const name=(LAST.nodes.find(d=>d.host===host)||{}).machine||host;
@@ -285,6 +290,9 @@ async function minerToggle(host,action,btn){
     const d=await r.json(); LAST.miners=d.miners; render(); if(!d.ok) alert(t("miner.failed",{action,err:d.error}));
   }catch(e){alert(e)}
 }
+// delegated on #nodes (re-rendered cards keep working): host/action ride in data-attributes,
+// no inline handler string to break out of even with a single quote in the server-provided host
+$("#nodes").addEventListener("click",e=>{const b=e.target.closest("button.sw[data-host]");if(b&&!b.disabled)minerToggle(b.dataset.host,b.dataset.action,b);});
 const isBusy=d=>d.online&&(d.state&&d.state!=="idle"&&d.state!=="loaded"||d.in_flight>0||d.phase);
 
 function card(d){
@@ -457,9 +465,12 @@ function applyTabs(){
   $("#foot").classList.toggle("tab-off",on&&TAB!=="tab");
   [...$("#nodes").children].forEach((el,i)=>el.classList.toggle("tab-off",on&&(LAST?.nodes?.[i]?.id!==TAB)));
   if(!on) return;
-  $("#tabs").innerHTML=L.map(t=>`<button class="${t.id===TAB?"on":""}" style="--tc:${t.c}" onclick="setTab('${esc(t.id)}')"><i class="${t.off?"off":t.busy?"busy":""}"></i><span>${esc(t.name)}</span></button>`).join("");
+  $("#tabs").innerHTML=L.map(t=>`<button class="${t.id===TAB?"on":""}" style="--tc:${t.c}" data-id="${esc(t.id)}"><i class="${t.off?"off":t.busy?"busy":""}"></i><span>${esc(t.name)}</span></button>`).join("");
 }
 function setTab(id){if(id===TAB)return;TAB=id;localStorage.setItem("cd_tab",id);applyTabs();scrollTo({top:0});document.body.classList.remove("hd-hide");}
+// delegated on #tabs (re-rendered buttons keep working): tab id comes from server JSON and must
+// not be interpolated into an inline JS handler, so a single quote cannot escape the string
+$("#tabs").addEventListener("click",e=>{const b=e.target.closest("button[data-id]");if(b)setTab(b.dataset.id);});
 MOB.addEventListener("change",applyTabs);
 if(QP.has("alle")) document.body.classList.add("shot");   // export view without controls
 // swipe left/right = next/previous tab (clearly horizontal gestures only)
@@ -477,25 +488,82 @@ addEventListener("scroll",()=>{const y=scrollY;
   lastY=y;},{passive:true});
 $("#bShot").onclick=async()=>{const b=$("#bShot");b.disabled=true;b.textContent=t("btn.shot_busy");
   try{const w=document.documentElement.clientWidth,dpr=Math.min(2,Math.max(1,Math.round(devicePixelRatio||1)));
-    const r=await fetch(`api/screenshot?w=${w}&dpr=${dpr}&stil=${TH}&hideip=${HIDE?1:0}`);
+    const r=await fetch(`api/screenshot?w=${w}&dpr=${dpr}&stil=${shotStil()}&hideip=${HIDE?1:0}`);
     if(!r.ok) throw new Error(await r.text());
     const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());
     a.download="cluster-dashboard-"+new Date().toISOString().replace(/[:.]/g,"-").slice(0,19)+".png";a.click();URL.revokeObjectURL(a.href);
   }catch(e){alert(t("err.shot",{msg:e.message}))}finally{b.disabled=false;b.textContent=t("btn.shot");}};
-const THEMES=[["","style.off"],["th-grad","style.grad"],["th-img","style.palms"]];
-function setTheme(i){document.body.classList.remove("th-grad","th-img");if(THEMES[i][0])document.body.classList.add(THEMES[i][0]);
-  $("#bTheme").textContent=t("btn.style",{name:t(THEMES[i][1])});localStorage.setItem("cd_theme",i);}
-let TH=+(new URLSearchParams(location.search).get("stil")??localStorage.getItem("cd_theme")??0)%THEMES.length; setTheme(TH);
-$("#bTheme").onclick=()=>setTheme(TH=(TH+1)%THEMES.length);
-let fails=0;
+// ---- Theme cycle: built-ins + custom backgrounds (F1), stored as key string ----
+// cd_theme stores the theme KEY, not an index: custom entries make the list length vary, so a
+// stored index could point at the wrong theme after add/delete. A pre-v2 numeric cd_theme held
+// the index into the built-in order ["off","grad","palms"] and is migrated once to its key.
+const BG_OLD=["off","grad","palms"];
+// custom gradient strings are editor-built; this shape is all index.html will ever apply
+// (inserted via element.style.background, never innerHTML, so no XSS path either way)
+const bgGradOk=s=>typeof s==="string"&&/^linear-gradient\(-?\d+deg(, ?#[0-9a-f]{6}){2,3}\)\s*$/.test(s);
+// image sources: browser-generated data URL or a server-side shot named bg-<12 hex>.<ext>;
+// anything else (hand-edited cd_bg, a renamed server file) never reaches the CSS
+const bgDataRe=/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]*$/, bgSrvRe=/^bg-[0-9a-f]{12}\.(png|jpg|webp)$/;
+const bgSrcOk=s=>typeof s==="string"&&(s.startsWith("data:")?bgDataRe.test(s):s.startsWith("bg/")&&bgSrvRe.test(s.slice(3)));
+function bgEntries(){try{return JSON.parse(localStorage.getItem("cd_bg")||"[]")}catch(e){return[]}}
+let THEMES=[],BG_SERVER=null,BG_SRVS=[];      // BG_* filled by the server probe below (endpoints by S1)
+function rebuildThemes(){
+  const loc=bgEntries().filter(e=>e&&e.id!=null&&e.name&&e.data).map(e=>({key:"loc:"+e.id,label:String(e.name),
+    grad:e.kind==="grad"?e.data:null,src:e.kind==="grad"?null:e.data}));
+  const srv=BG_SERVER?BG_SRVS.filter(n=>typeof n==="string").map(n=>({key:"srv:"+n,
+    label:String(n).replace(/^bg-/,"").replace(/\.[a-z0-9]+$/i,""),src:"bg/"+encodeURIComponent(n)})):[];
+  THEMES=[{key:"off",t:"style.off",cls:""},{key:"grad",t:"style.grad",cls:"th-grad"},
+    {key:"palms",t:"style.palms",cls:"th-img"}].concat(loc,srv);
+}
+function setTheme(key,persist=true){
+  const e=THEMES.find(t=>t.key===key)||THEMES[0]; TH=e.key;
+  document.body.classList.remove("th-grad","th-img","th-cus");
+  const ov=$("#cusbgbg");
+  if(e.cls!==undefined){ if(e.cls)document.body.classList.add(e.cls); ov.style.background="";
+    $("#bTheme").textContent=t("btn.style",{name:t(e.t)}); }
+  else{ document.body.classList.add("th-cus");
+    ov.style.background=e.grad!=null?(bgGradOk(e.grad)?e.grad:""):(bgSrcOk(e.src)?`url('${e.src}') center/cover fixed no-repeat`:"");
+    $("#bTheme").textContent=t("btn.style",{name:e.label}); }
+  if(persist)try{localStorage.setItem("cd_theme",TH)}catch(e){alert(t("cfg.bg_quota"))}
+}
+// server-side shots render ?stil=<built-in index 0..2>; custom themes are browser-local, so map
+// them to the closest built-in (image → palms, gradient → gradient) for the capture
+function shotStil(){const e=THEMES.find(t=>t.key===TH)||THEMES[0];
+  return e.cls==="th-grad"?1:e.cls==="th-img"?2:e.grad!=null?1:e.src?2:0}
+let WANTED=String(QP.get("stil")??localStorage.getItem("cd_theme")??"0");
+if(/^-?\d+$/.test(WANTED)) WANTED=BG_OLD[+WANTED]||BG_OLD[0];   // migrate old numeric cd_theme/?stil=
+let TH=WANTED;
+rebuildThemes();
+const wantedKnown=THEMES.some(t=>t.key===WANTED);
+TH=wantedKnown?WANTED:THEMES[0].key;          // unknown/deleted key → first built-in
+setTheme(TH,wantedKnown);                     // do not persist the fallback: the probe may still deliver WANTED
+$("#bTheme").onclick=()=>{const i=THEMES.findIndex(t=>t.key===TH);setTheme(THEMES[(i+1)%THEMES.length].key)};
+(async()=>{ // server-mode probe: 200/401/403 mean the endpoint exists, 404/error → local fallback
+  try{const r=await fetch("api/bg");BG_SERVER=[200,401,403].includes(r.status);
+    if(BG_SERVER&&r.status===200){try{const d=await r.json();BG_SRVS=Array.isArray(d)?d:[]}catch(e){}}
+  }catch(e){BG_SERVER=false}
+  if(!BG_SERVER)return;
+  rebuildThemes();
+  if(THEMES.some(t=>t.key===WANTED)&&TH!==WANTED)setTheme(WANTED);   // wanted srv theme arrived late
+})();
+let fails=0,tickRun=0,pendDelay=null;
 async function tick(){
+  const run=++tickRun;                     // a visibilitychange tick supersedes any in-flight one
   try{
     const r=await fetch("api/all",{cache:"no-store"}); if(r.status===401){location.href="login";return;} const d=await r.json();
+    if(run!==tickRun)return;                 // superseded: the newer tick owns LAST and the view
     LAST=d; render();
     $("#upd").textContent=t("hdr.updated",{time:new Date(d.time*1000).toLocaleTimeString(I18N.locale)}); fails=0;
   }catch(e){ $("#upd").textContent=t("hdr.unreachable",{n:++fails}); }
+  if(run!==tickRun)return;                 // superseded (fetch threw): the newer tick schedules itself
+  if(DEMO){setTimeout(tick,(LAST?.poll_s||2)*1000);return;}   // ?demo=1 keeps polling regardless
+  if(document.hidden){pendDelay=(LAST?.poll_s||2)*1000;return;}  // hidden: remember the delay, skip the timer
+  pendDelay=null;
   setTimeout(tick,(LAST?.poll_s||2)*1000);
 }
+// visible again → the postponed poll fires immediately
+document.addEventListener("visibilitychange",()=>{if(DEMO||document.hidden||pendDelay==null)return;
+  pendDelay=null;++tickRun;tick();});
 // load language, then start; the switcher changes without reloading
 function relabel(){setTheme(TH);setHead(HMIN);render();}
 $("#bLang").onclick=()=>i18nNext(relabel);

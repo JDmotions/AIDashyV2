@@ -14,11 +14,15 @@ tunnel.log
 tunnel.url
 tunnel.url.last
 shots/
+backgrounds/
+dashboard.log*
 __pycache__/
 # Binary (download: github.com/cloudflare/cloudflared/releases)
 bin/cloudflared
 # Old versions and third-party reference
 *.v1
 ref-strata-fleet-v28/
+# Test artifacts written by tests/test_server_misc.py
+tests/_artifacts/
 # Local tunnel settings (e-mail)
 tunnel.env
