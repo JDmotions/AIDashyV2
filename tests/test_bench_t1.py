@@ -677,8 +677,10 @@ class _BenchRunStubBase(unittest.TestCase):
         self.result = None
         self._saved = {"run_set": server.bench.run_set, "bench_resolve": server.bench_resolve,
                        "miner_gate_state": server.miner_gate_state,
-                       "bench_gate_warning": server.bench_gate_warning, "bench_best": server.store.bench_best}
+                       "bench_gate_warning": server.bench_gate_warning, "bench_best": server.store.bench_best,
+                       "record_run": server.store.record_run}
         self._seen = dict(server.SRV_SEEN)
+        self._seen_key = self.node
         self._cfg = json.loads(json.dumps(tsm.CFG))
         srv = {"id": self.node, "host": "127.0.0.1", "port": 9, "url": "http://127.0.0.1:9", "service": "stub"}
         server.SRV_SEEN[self.node] = dict(srv)
@@ -691,6 +693,7 @@ class _BenchRunStubBase(unittest.TestCase):
         server.miner_gate_state = lambda srv: None
         server.bench_gate_warning = lambda srv, n: None
         server.store.bench_best = lambda *a, **k: {"rows": [], "comparable": True}
+        server.store.record_run = lambda run: run.get("stored")
 
     def tearDown(self):
         server.bench.run_set = self._saved["run_set"]
@@ -698,7 +701,8 @@ class _BenchRunStubBase(unittest.TestCase):
         server.miner_gate_state = self._saved["miner_gate_state"]
         server.bench_gate_warning = self._saved["bench_gate_warning"]
         server.store.bench_best = self._saved["bench_best"]
-        server.SRV_SEEN.clear()
+        server.store.record_run = self._saved["record_run"]
+        server.SRV_SEEN.pop(self._seen_key, None)
         server.SRV_SEEN.update(self._seen)
         tsm.CFG.clear()
         tsm.CFG.update(self._cfg)
@@ -731,7 +735,6 @@ class BenchPayloadTests(_BenchRunStubBase):
         tsm.CFG["bench"] = {**(tsm.CFG.get("bench") or {}), "timeout_s": 17}
         self.result = self._res("long")
         server.bench_run(self.node, "long")
-        self.assertEqual(self.calls[-1]["timeout"], server.bench_cfg()["timeout_s"])
         self.assertEqual(self.calls[-1]["timeout"], 17)
         self.assertNotEqual(self.calls[-1]["timeout"], server.bench.TIMEOUT)
 

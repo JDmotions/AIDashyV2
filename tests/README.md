@@ -16,7 +16,7 @@ python3 -m unittest tests.test_engines -v                  # adapter suite only 
 | `test_server_misc.py` | 13 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
 | `test_health_alerts.py` | 24 | health.py rules (offline/degraded/stuck, window cut), alerts.py transitions/delivery, import_config alert keys |
-| `test_bench_t1.py` | 27 | T1: p95 over 30 samples vs. hand-computed nearest rank, burst storage (UNIQUE incl. idx) and migration of an old DB, configurable p95_min_n, clamp, throttle codes; store seam points_between/p95_between, close/stats defined once; B1/B2: idle refusal, 429 on a parallel run, CSV round trip, export without node (400 + i18n), URL-decoded node ids on /api/bench*, /api/history, fresh idle poll instead of the cached snapshot, engine lost from discovery still refused |
+| `test_bench_t1.py` | 43 | T1: p95 over 30 samples vs. hand-computed nearest rank, burst storage (UNIQUE incl. idx) and migration of an old DB, configurable p95_min_n, clamp, throttle codes; store seam points_between/p95_between, close/stats defined once; B1/B2: idle refusal, 429 on a parallel run, CSV round trip, export without node (400 + i18n), URL-decoded node ids on /api/bench*, /api/history, fresh idle poll instead of the cached snapshot, engine lost from discovery still refused |
 
 Requirements: Python ≥ 3.12, no external packages (stdlib + `engines.py` from the project root;
 `tests/engines.py` registers one shared module instance, so start from the root).

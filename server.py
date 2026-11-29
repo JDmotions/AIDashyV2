@@ -1790,6 +1790,9 @@ class H(BaseHTTPRequestHandler):
                                                                HIST_DEFAULTS["max_points"])))
         except (TypeError, ValueError):
             max_rows = HIST_DEFAULTS["max_points"]
+        # bench.max_rows caps the whole benchmark namespace, the read routes included: an operator who
+        # set 50 in the config gets at most 50 rows out of /api/bench*, not 500 from the history default.
+        max_rows = min(max_rows, bench_cfg()["max_rows"])
         # An empty profile stays empty here: the read routes then show every stored profile, while the
         # run route falls back to the default set (bench.py), because a run needs a defined prompt set.
         profile = str(params.get("profile") or "").strip()[:40]
