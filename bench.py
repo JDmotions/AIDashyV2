@@ -29,6 +29,7 @@ at once.
 import hashlib
 import json
 import math
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -53,12 +54,32 @@ PROMPT_SETS = {
     ],
 }
 DEFAULT_PROFILE = "long"
+# Agentic mode: N concurrent requests on ONE engine - the load of N agents working at the same time. Its
+# profile is agentic-x<N>, so its runs form their own series and never mix into the sequential best.
+AGENTIC_N = (2, 4, 8)
+AGENTIC_BASE = "long"
+
+
+def agentic_n(profile):
+    """N of an agentic profile name (agentic-x4 -> 4), None for any other profile or an N outside AGENTIC_N."""
+    name = str(profile or "")
+    if name.startswith("agentic-x") and name[9:].isdigit() and int(name[9:]) in AGENTIC_N:
+        return int(name[9:])
+    return None
+
+
+def agentic_prompt(prompt, k, n):
+    """The prompt of agent k: a fixed leading tag so N identical prompts do not collapse into one prefix-cache
+    hit (that would measure the cache, not N agents). Deterministic, so the prompt hash stays comparable."""
+    return f"Agent {k + 1} of {n}. " + prompt
 COMPLETION_PATH = "/v1/chat/completions"
 
 
 def profile_set(profile):
     """Prompts of one profile. An unknown name falls back to DEFAULT_PROFILE instead of becoming a
     new (uncomparable) condition."""
+    if agentic_n(profile):
+        return PROMPT_SETS[AGENTIC_BASE]
     return PROMPT_SETS.get(str(profile or DEFAULT_PROFILE)) or PROMPT_SETS[DEFAULT_PROFILE]
 
 
@@ -66,14 +87,18 @@ def norm_profile(profile):
     """The profile name as it is stored: the name of the set that was actually used, so a stored run
     never carries a profile name whose prompt set only exists as a fallback."""
     name = str(profile or DEFAULT_PROFILE)
-    return name if name in PROMPT_SETS else DEFAULT_PROFILE
+    return name if name in PROMPT_SETS or agentic_n(name) else DEFAULT_PROFILE
 
 
 def prompt_hash(profile):
     """Hash of the fixed prompt set, stored with every run so runs are only compared when the set,
     max_tokens and temperature match. sha256 over the prompts joined with \\n, so the same set gives the
     same hash on every machine; first 16 hex digits, short enough to read in a CSV."""
-    return hashlib.sha256("\n".join(profile_set(profile)).encode("utf-8")).hexdigest()[:16]
+    text = "\n".join(profile_set(profile))
+    n = agentic_n(profile)
+    if n:                       # the concurrency is part of the condition: x4 is never compared with x2
+        text += f"\nconcurrency={n}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def new_run(node_id, profile, ts=None):
@@ -145,6 +170,10 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
             if not line:
                 continue
             if not line.startswith("data:"):
+                # SSE comment lines (`: keep-alive`) are part of a streamed answer and carry no data;
+                # some engines (llama.cpp) send them while prefilling. They are skipped, not parsed.
+                if line.startswith(":"):
+                    continue
                 # Non-streamed answer: the engine ignored stream, so the whole generation happened
                 # before this byte. TTFT is the time to the first byte, no phase split possible.
                 try:
@@ -213,11 +242,18 @@ def run_set(srv, profile, in_flight, max_runs=None, node_id=None):
     """
     cap = int(max_runs or MAX_ROWS)
     pr = norm_profile(profile)
+    if agentic_n(pr):
+        return run_agentic(srv, pr, in_flight, max_runs=cap, node_id=node_id)
     out = {"node_id": node_id or srv.get("id"), "profile": pr, "prompt_hash": prompt_hash(pr),
            "max_tokens": int(MAX_TOKENS), "temperature": float(TEMPERATURE),
            "runs": [], "message_key": None}
     for i, prompt in enumerate(profile_set(pr)[:cap]):
-        busy = in_flight(srv) if callable(in_flight) else in_flight
+        # exclude_self is passed only when the caller knows its own request is counted by the source. Here
+        # the check runs inside the benchmark request, so it applies to a source that counts itself
+        # (srv["counts_self"], set by bench_in_flight on our engine's activity path or injected by a test).
+        # An adapter poll does not count the caller, so nothing is subtracted there and a value of 1 stays a
+        # competing load. A stub without this flag is refused as not idle instead of guessed.
+        busy = in_flight(srv, exclude_self=bool(srv.get("counts_self"))) if callable(in_flight) else in_flight
         if busy is None:
             # Nothing reported the engine's state. That is not "idle": a value measured on an engine
             # whose load cannot be confirmed is not comparable, so the run is refused with bench.not_idle.
@@ -240,6 +276,70 @@ def run_set(srv, profile, in_flight, max_runs=None, node_id=None):
         out["runs"].append(run)
         if run["error"]:
             out["message_key"] = "bench.error"
+    if not out["runs"]:
+        out["message_key"] = "bench.no_data"
+    return out
+
+
+def _idle_refusal(srv, in_flight, node_id, pr, i):
+    """The same idle rule as run_set: None from the source is not idle, > 0 is a competing load. Returns a
+    refused run (with its message key) or None when the engine is idle."""
+    busy = in_flight(srv, exclude_self=bool(srv.get("counts_self"))) if callable(in_flight) else in_flight
+    key = "bench.not_idle" if busy is None else ("bench.engine_busy" if int(busy or 0) > 0 else None)
+    if not key:
+        return None
+    refused = new_run(node_id, pr)
+    refused.update({"error": key, "refused": True, "in_flight": busy, "prompt_index": i})
+    return refused
+
+
+def run_agentic(srv, profile, in_flight, max_runs=None, node_id=None):
+    """Agentic mode: per prompt of the base set one round of N concurrent requests on the one engine.
+    The engine must be idle before every round (our own round is finished by then, so nothing of ours is
+    in flight). Every request is stored as its own run - TTFT and decode tok/s per stream, which is what an
+    agent sees under load. The aggregate throughput of a round (all tokens / round wall time) is returned in
+    `rounds`; it is not a bench_runs column, so it is not stored - reported, not invented as a per-run value.
+    Threads only (stdlib); no storage, no miner action here."""
+    pr = norm_profile(profile)
+    n = agentic_n(pr)
+    node = node_id or srv.get("id")
+    out = {"node_id": node, "profile": pr, "prompt_hash": prompt_hash(pr), "max_tokens": int(MAX_TOKENS),
+           "temperature": float(TEMPERATURE), "concurrency": n, "runs": [], "rounds": [], "message_key": None}
+    cap = int(max_runs or MAX_ROWS)
+    for i, prompt in enumerate(profile_set(pr)):
+        if len(out["runs"]) + n > cap:
+            break
+        refused = _idle_refusal(srv, in_flight, node, pr, i)
+        if refused:
+            out["runs"].append(refused)
+            out["message_key"] = refused["error"]
+            return out
+        results = [None] * n
+
+        def agent(k):
+            try:
+                results[k] = run_once(srv, agentic_prompt(prompt, k, n), profile=pr, node_id=node)
+            except Exception as ex:      # one failing agent must not lose the others' results
+                r = new_run(node, pr)
+                r["error"] = f"{type(ex).__name__}: {ex}"
+                results[k] = r
+        t0 = time.time()
+        threads = [threading.Thread(target=agent, args=(k,), daemon=True) for k in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.time() - t0
+        for k, run in enumerate(results):
+            run["prompt_index"] = i
+            run["agent"] = k
+            out["runs"].append(run)
+            if run.get("error"):
+                out["message_key"] = "bench.error"
+        toks = sum(int(r.get("tokens") or 0) for r in results if r.get("ok"))
+        out["rounds"].append({"prompt_index": i, "wall_s": round(wall, 3), "tokens": toks,
+                              "ok": sum(1 for r in results if r.get("ok")),
+                              "aggregate_tok_s": round(toks / wall, 2) if wall > 0 and toks else None})
     if not out["runs"]:
         out["message_key"] = "bench.no_data"
     return out

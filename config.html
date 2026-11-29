@@ -83,6 +83,15 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
   </section>
 
   <section class="card">
+    <h2 data-i18n="cfg.bench"></h2>
+    <p class="hint" data-i18n-html="cfg.bench_hint"></p>
+    <div class="row-actions">
+      <label><input type="checkbox" id="benchOn"><span data-i18n="cfg.bench_enabled"></span></label>
+      <button id="benchClear" data-i18n="cfg.bench_clear"></button>
+    </div>
+  </section>
+
+  <section class="card">
     <h2 data-i18n="cfg.bg"></h2>
     <p class="hint" data-i18n-html="cfg.bg_hint"></p>
     <p class="hint" id="bgMode"></p>
@@ -96,7 +105,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
         <div><label data-i18n="cfg.bg_grad_c2"></label><input type="color" id="gC2" value="#8b7cff"></div>
         <div><label data-i18n="cfg.bg_grad_c3"></label><input type="color" id="gC3" value="#120a24"></div>
         <div><label data-i18n="cfg.bg_grad_angle"></label><input id="gA" type="number" min="-180" max="180" value="135"></div>
-        <div><label>&nbsp;</label><div class="row-actions" style="margin-top:0"><button id="gPrev" data-i18n="cfg.bg_preview"></button><button class="primary" id="gSave" data-i18n="cfg.bg_grad_save"></button></div></div>
+        <div><label>&nbsp;</label><div class="row-actions" style="margin-top:0"><button id="gPrev" data-i18n="cfg.bg_preview"></button><button class="primary" id="gSave" data-i18n="cfg.bg_grad_save"></button><button id="gCancel" data-i18n="cfg.bg_grad_cancel" hidden></button></div></div>
       </div>
       <div id="gSwatch" style="height:48px;border-radius:8px;margin-top:8px;border:1px solid var(--line2)"></div>
     </div>
@@ -149,6 +158,9 @@ function fill(c){CFG=c;
   Object.entries(c.services||{}).forEach(([k,v])=>sRow(k,v));
   (c.keys||[]).forEach(kRow);(c.key_files||[]).forEach(fRow);
   for(const k of ["scan_ports","rediscover_s","poll_s","timeout_s","port","host"]) $("#"+k).value=c[k]??(k==="poll_s"?2:"");
+  // bench block: the switch is editable here, so fill must set it from the server answer rather than leave
+  // the checkbox on its markup default after a language change or a save
+  $("#benchOn").checked=Boolean((c.bench||{}).enabled);
 }
 function gather(){
   const val=(tr,k)=>tr.querySelector(`[data-k=${k}]`).value.trim();
@@ -161,9 +173,10 @@ function gather(){
     engines:Object.fromEntries([...$("#others").children].map(tr=>[tr.dataset.id,{enabled:tr.querySelector("[data-k=on]").checked,ports:tr.querySelector("[data-k=ports]").value.trim()}])),
     key_files:[...$("#keyfiles").children].map(tr=>tr.querySelector("input").value.trim()).filter(Boolean),
     scan_ports:$("#scan_ports").value, rediscover_s:+$("#rediscover_s").value, poll_s:+$("#poll_s").value,
-    timeout_s:+$("#timeout_s").value, port:+$("#port").value, host:$("#host").value.trim(), rev:CFG?.rev};
+    timeout_s:+$("#timeout_s").value, port:+$("#port").value, host:$("#host").value.trim(), rev:CFG?.rev,
+    bench:{enabled:$("#benchOn").checked}};
 }
-async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});if(r.status===401){location.href="login";throw "login";}return [r.ok,await r.json()];}
+async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});if(r.status===401){location.href="login";throw "login";}return [r.ok,await r.json().catch(()=>({})),r.status];}
 async function save(){
   const [ok,d]=await post("api/config",gather());
   if(ok){fill(d.config);msg(t("cfg.saved")+(d.notes?.length?" – "+d.notes.join(" "):""),true);}
@@ -181,12 +194,31 @@ async function scan(tr){
   }catch(e){out.innerHTML=`<span class="bad">${esc(e)}</span>`;}
 }
 $("#save").onclick=save;
+
+// Clear the stored benchmark list. Confirmation on the client, then a POST through the same guards as
+// every other write route (host allow list, login, Origin). With a node only that node's rows are cleared;
+// without one the whole bench namespace. The button stays disabled for the request so a double click cannot
+// delete twice - unlike the export button, which re-enabled itself before the 401 path could run.
+$("#benchClear").onclick=async()=>{
+  if(!confirm(t("cfg.bench_clear_all")))return;
+  const btn=$("#benchClear");btn.disabled=true;
+  try{
+    // The route takes an optional node; the config page has no node picker, so it clears all nodes.
+    // cfg.bench_clear_node is the message for a node-scoped clear and stays unused until a picker exists.
+    const [ok,d,st]=await post("api/bench/clear",{});
+    // An empty error list is not an empty message: a refused write can answer with only a status code.
+    // The rule for fields that may be empty is to show a reason instead of a blank cell, so the fallback
+    // names the status when nothing else is available.
+    if(!ok){msg(t("cfg.bench_clear_fail",{e:(d.errors||[]).join(", ")||d.message_key||("HTTP "+st)}),false);return;}
+    msg(t("cfg.bench_cleared",{runs:d.deleted?.runs??0,bests:d.deleted?.bests??0}),true);
+  }catch(e){msg(t("cfg.bench_clear_fail",{e:e.message||e}),false);}
+  finally{btn.disabled=false;}
+};
 async function dl(url){const r=await fetch(url,{cache:"no-store"});if(r.status===401){location.href="login";return;}
   if(!r.ok){const d=await r.json().catch(()=>({}));msg(t("cfg.error",{e:(d.errors||[r.status]).join(", ")}),false);return;}
   const name=(r.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/)?.[1]||"cluster-dashboard-config.json";
   const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());a.download=name;a.click();URL.revokeObjectURL(a.href);msg(t("cfg.exported",{name}),true);}
-$("#exp").onclick=()=>dl("api/config/export");
-$("#expS").onclick=()=>{if(confirm(t("cfg.confirm_secrets")))dl("api/config/export?secrets=1");};
+$("#exp").onclick=()=>dl("api/config/export");$("#expS").onclick=()=>{if(confirm(t("cfg.confirm_secrets")))dl("api/config/export?secrets=1");};
 $("#imp").onclick=()=>$("#impF").click();
 $("#impF").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;
   let data;try{data=JSON.parse(await f.text());}catch{msg(t("cfg.bad_json"),false);return;}
@@ -235,11 +267,22 @@ function renderBg(){
   bgList().forEach(e=>{if(!e||e.id==null||!e.name||!e.data)return;      // local entries: image or gradient
     const key="loc:"+e.id,grad=e.kind==="grad";
     const tr=document.createElement("tr");
-    tr.innerHTML=`<td>${esc(e.name)}</td><td>${t(grad?"cfg.bg_kind_grad":"cfg.bg_kind_img")}</td><td style="width:1%;white-space:nowrap"><button class="x" data-a="use">${t("cfg.bg_use")}</button><button class="x" data-a="ren">${t("cfg.bg_rename")}</button><button class="x" data-a="del">${t("cfg.bg_delete")}</button></td>`;
+    tr.innerHTML=`<td>${esc(e.name)}</td><td>${t(grad?"cfg.bg_kind_grad":"cfg.bg_kind_img")}</td><td style="width:1%;white-space:nowrap"><button class="x" data-a="use">${t("cfg.bg_use")}</button><button class="x" data-a="edit">${t("cfg.bg_edit")}</button><button class="x" data-a="del">${t("cfg.bg_delete")}</button></td>`;
     tr.querySelector('[data-a=use]').onclick=()=>{try{localStorage.setItem("cd_theme",key)}catch(err){msg(t("cfg.bg_quota"),false);return;}
       msg(t("cfg.bg_used",{name:e.name}),true);};
-    tr.querySelector('[data-a=ren]').onclick=()=>{const nn=prompt(t("cfg.bg_rename"),e.name);if(!nn||nn===e.name)return;
-      if(bgWrite(bgList().map(x=>x&&x.id===e.id?{...x,name:nn}:x))){e.name=nn;renderBg();msg(t("cfg.bg_renamed",{name:nn}),true);}};
+    // edit: a gradient opens the SAME editor that created it, filled with its values (name, three colors,
+    // angle, live swatch); saving replaces the entry in place. An image has no editable look - its data URL is
+    // the encoded bytes - so only its name is edited, in one prompt; a new look is a new upload.
+    tr.querySelector('[data-a=edit]').onclick=()=>{
+      if(grad){gradOpen(e);return;}
+      const nn=prompt(t("cfg.bg_edit_name"),e.name);
+      if(nn===null)return;
+      if(!nn.trim()){msg(t("cfg.bg_edit_bad"),false);return;}
+      const list=bgList(),hit=list.find(x=>x&&x.id===e.id);
+      if(!hit){msg(t("cfg.bg_edit_bad"),false);return;}
+      hit.name=nn.trim().slice(0,60);
+      if(bgWrite(list)){msg(t("cfg.bg_edited",{name:hit.name}),true);renderBg();}
+    };
     tr.querySelector('[data-a=del]').onclick=()=>{if(bgWrite(bgList().filter(x=>!x||x.id!==e.id))){msg(t("cfg.bg_deleted",{name:e.name}),true);renderBg();}};
     tb.append(tr);});
 }
@@ -277,7 +320,31 @@ function gradCss(){
   const a=Math.max(-180,Math.min(180,Math.round(+$("#gA").value||0)));
   return `linear-gradient(${a}deg, ${$("#gC1").value}, ${$("#gC2").value}, ${$("#gC3").value})`;
 }
-$("#addBgGrad").onclick=()=>{const ed=$("#gradEd");ed.hidden=!ed.hidden;$("#gSwatch").style.background=gradCss();};
+// One editor for create and edit. GRAD_EDIT holds the id of the entry being edited, null = create.
+let GRAD_EDIT=null;
+function gradMode(id){
+  GRAD_EDIT=id;
+  const save=$("#gSave"),k=id==null?"cfg.bg_grad_save":"cfg.bg_grad_update";
+  save.dataset.i18n=k;save.textContent=t(k);
+  $("#gCancel").textContent=t("cfg.bg_grad_cancel");$("#gCancel").hidden=id==null;
+}
+function gradClose(){$("#gradEd").hidden=true;$("#gSwatch").style.background="";gradMode(null);}
+function gradOpen(e){                           // fill the editor from a stored gradient
+  const m=String(e.data).match(/^linear-gradient\((-?\d+)deg((?:, ?#[0-9a-f]{6}){2,3})\)\s*$/i);
+  if(!m){msg(t("cfg.bg_edit_bad"),false);return;}
+  const cols=m[2].match(/#[0-9a-f]{6}/gi).map(x=>x.toLowerCase());
+  while(cols.length<3)cols.push(cols[cols.length-1]);      // a 2-stop entry keeps its look with 3 stops
+  $("#gN").value=e.name;$("#gA").value=m[1];
+  ["gC1","gC2","gC3"].forEach((id,i)=>$("#"+id).value=cols[i]);
+  gradMode(e.id);$("#gradEd").hidden=false;$("#gSwatch").style.background=gradCss();
+  $("#gradEd").scrollIntoView({behavior:"smooth",block:"center"});$("#gN").focus();
+}
+$("#addBgGrad").onclick=()=>{
+  const ed=$("#gradEd");
+  if(!ed.hidden&&GRAD_EDIT==null){gradClose();return;}       // second click closes the create editor
+  gradMode(null);$("#gN").value="";ed.hidden=false;$("#gSwatch").style.background=gradCss();
+};
+$("#gCancel").onclick=gradClose;
 ["gC1","gC2","gC3","gA"].forEach(id=>$("#"+id).addEventListener("input",()=>$("#gSwatch").style.background=gradCss()));
 $("#gPrev").onclick=()=>{                       // preview = apply only a gradient the validator accepts
   const css=gradCss();
@@ -287,9 +354,17 @@ $("#gPrev").onclick=()=>{                       // preview = apply only a gradie
 $("#gSave").onclick=()=>{
   const css=gradCss(),name=$("#gN").value.trim()||t("cfg.bg_grad_def");
   if(!bgGradRe.test(css)){msg(t("cfg.bg_grad_bad"),false);return;}
-  const list=bgList(),id=list.reduce((m,x)=>Math.max(m,+x.id||0),0)+1;
-  list.push({id,name,kind:"grad",data:css});
-  if(bgWrite(list)){$("#gSwatch").style.background="";$("#gradEd").hidden=true;msg(t("cfg.bg_added",{name}),true);renderBg();}
+  const list=bgList();
+  if(GRAD_EDIT!=null){                         // edit: replace in place, same id, so "in use" keeps pointing at it
+    const hit=list.find(x=>x&&x.id===GRAD_EDIT);
+    if(!hit){msg(t("cfg.bg_edit_bad"),false);return;}
+    hit.name=name.slice(0,60);hit.kind="grad";hit.data=css;
+    if(bgWrite(list)){gradClose();msg(t("cfg.bg_edited",{name:hit.name}),true);renderBg();}
+    return;
+  }
+  const id=list.reduce((m,x)=>Math.max(m,+x.id||0),0)+1;
+  list.push({id,name:name.slice(0,60),kind:"grad",data:css});
+  if(bgWrite(list)){gradClose();msg(t("cfg.bg_added",{name}),true);renderBg();}
 };
 
 $("#bLang").onclick=()=>i18nNext();   // i18nApply also translates the table rows, inputs are kept

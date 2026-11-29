@@ -813,6 +813,7 @@ def collect_all(sampler=False):
 HIST_DEFAULTS = {"enabled": True, "max_points": 500, "raw_retention_s": 86400,
                  "retention_s": 2592000, "check_writes": 200,
                  "p95_min_n": 20}     # T1: minimum samples for a p95, configurable (config.json history)
+BENCH_DEFAULTS = {"enabled": True, "max_rows": 500, "timeout_s": 60}   # B1: the benchmark page and its runs
 HIST_RANGES = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000}
 SKIP_AFTER = 5             # cost control: an unreachable host is not polled every interval
 
@@ -832,6 +833,24 @@ def history_cfg():
             out[k] = bool(v) if k == "enabled" else int(v)
         except (TypeError, ValueError):
             pass
+    return out
+
+
+def bench_cfg():
+    """Benchmark options from config.json, defaults for anything missing or unparseable. `enabled` decides
+    both the page on the main view and whether a run is allowed; it is not a display filter, so a disabled
+    benchmark must also refuse a run instead of measuring anyway."""
+    out = dict(BENCH_DEFAULTS)
+    for k, v in (CFG.get("bench") or {}).items():
+        if k not in out:
+            continue
+        try:
+            out[k] = bool(v) if k == "enabled" else int(v)
+        except (TypeError, ValueError):
+            pass
+    # same bounds as apply_config: config.json can be edited by hand, the read path must not trust it
+    out["max_rows"] = min(BENCH_DEFAULTS["max_rows"], max(10, out["max_rows"]))
+    out["timeout_s"] = max(1, min(300, out["timeout_s"]))
     return out
 
 
@@ -906,8 +925,29 @@ def start_sampler():
 
 # ---------------------------------------------------------------- B1: benchmark (sequential, stored)
 BENCH_MAX_ROWS = 500          # rows per response, the same cap as /api/history (max_points)
-BENCH_LOCK = threading.Lock()
-BENCH_STATE = {"active": False, "node": None, "profile": None, "started": 0, "runs": 0}
+BENCH_LOCK = threading.Lock()   # short mutex around BENCH_ACTIVE only - never held during a run
+# Active runs by node id: {node_id: {"host", "profile", "started", "runs"}}. Runs on different hosts run in
+# parallel; one run per host at a time. Per host, not per node: two engines on the same machine share
+# GPU/CPU/memory bandwidth, and a run next to another run there measures the neighbour too. Parallel load on
+# ONE engine is the agentic extra (bench.py, profile agentic-xN), which is still one claimed run per host.
+BENCH_ACTIVE = {}
+
+
+def bench_host(node_id):
+    """Host part of a node id (service@host:port) - the slot key: one run per host at a time."""
+    return str(node_id).split("@", 1)[-1].rsplit(":", 1)[0]
+
+
+def bench_claim(node_id, profile):
+    """Check and claim a run slot in one block under the lock (read-check-write as one unit, otherwise two
+    requests could both see a free slot). Returns None when claimed, else the active run that blocks it."""
+    host = bench_host(node_id)
+    with BENCH_LOCK:
+        block = next(((n, a) for n, a in BENCH_ACTIVE.items() if a["host"] == host), None)
+        if block:
+            return {"node": block[0], "profile": block[1]["profile"], "runs": block[1]["runs"]}
+        BENCH_ACTIVE[node_id] = {"host": host, "profile": str(profile or ""), "started": time.time(), "runs": 0}
+        return None
 
 
 def bench_resolve(node_id):
@@ -937,18 +977,26 @@ def _bench_srv(node_id, s, machine, stale=False):
             "name": machine.get("name") or s["host"], "stale": stale}
 
 
-def bench_in_flight(srv):
+def bench_in_flight(srv, exclude_self=False):
     """Requests in flight on that engine, from a FRESH poll right before the run - not from the sampler
     snapshot. The snapshot can be up to one cache window old, and a run started on it was measured while
     two requests were running (refused only 2.6 s later): a benchmark on a loaded engine measures the
     load, not the engine. The poll goes through the existing engine layer (engines.poll for third-party
     adapters, /v1/status for our own engine), under a separate state id (<id>#bench-idle), so it does not
     shorten the sampler's rate window or consume its TTFT bucket deltas.
+    `counts_self` says whether the source being read already includes the caller's own request. It is true for
+    our engine, whose /v1/status activity counter counts the caller; an adapter poll does not count it. When a
+    caller is inside its own request and passes exclude_self, a self-counting source reports 1 for that run, so
+    only > 1 is a competing load; on a source that does not count the caller, any value >= 1 refuses. A stub or
+    mock source counts itself by definition — the value it returns is the caller's own claim — so tests mark it
+    with srv["counts_self"]. Nothing is subtracted on a source that does not count the caller: that would hide a
+    real competing load.
     Returns None when the engine does not answer or reports nothing - None is not treated as idle
     (nothing is guessed), the run is then refused with bench.not_idle. No nvidia-smi, no shell, no miner."""
     probe = {"id": srv["id"] + "#bench-idle", "name": srv.get("name") or srv["id"], "host": srv.get("host"),
              "port": srv.get("port"), "service": srv["service"]}
     try:
+        counts_self = bool(srv.get("counts_self"))   # injected by a test stub; real sources set it below
         if srv.get("adapter"):
             if engines is None or srv["service"] not in getattr(engines, "POLL", {}):
                 return None
@@ -960,10 +1008,31 @@ def bench_in_flight(srv):
             st = get({"url": srv["url"], "key": srv.get("key")}, "/v1/status")
             act = (st or {}).get("activity") if isinstance(st, dict) else None
             v = num((act or {}).get("in_flight")) if isinstance(act, dict) else None
-        return int(v) if v is not None else None
+            counts_self = True   # our own activity counter includes the caller's request
+        if v is None:
+            return None
+        n = int(v)
+        # exclude_self applies only to a source that counts the caller, so on any other source every value
+        # >= 1 refuses; on a self-counting source 1 is the caller's own run. Nothing is guessed as idle.
+        if exclude_self and counts_self and n >= 1:
+            return n - 1
+        return n
     except Exception as ex:
         log_error(f"bench idle check {srv['id']}: {type(ex).__name__}: {ex}")
         return None
+
+
+def miner_gate_state(node):
+    """The miner-gate state for a node's host, read from the existing miner cache only. Returns None when
+    the host has no miner config or nothing is known about it - that is not treated as "not paused", because
+    nothing is guessed. Never starts or stops anything: miner control belongs to the dashboard."""
+    host = node.get("host")
+    if not (CFG.get("miners") or {}).get(host):
+        return None
+    st = miner_status().get(host) or {}
+    if st.get("paused"):
+        return {"key": "bench.gate_paused", "params": {"host": host}}
+    return None
 
 
 def bench_gate_warning(node, runs):
@@ -978,24 +1047,38 @@ def bench_gate_warning(node, runs):
 
 
 def bench_run(node_id, profile, max_runs=None):
-    """One sequential benchmark set against one engine, under the global lock.
-    A second request while a run is active gets 429 with bench.busy - never a parallel run, because two
-    runs at the same engine are not the same measurement. Before every run the engine must be idle.
+    """One sequential benchmark set against one engine, in a claimed run slot (bench_claim).
+    Runs on different hosts may run in parallel; a request for a host that already has an active run gets 429
+    with bench.busy. The agentic profile (agentic-xN) puts N concurrent requests on the ONE engine of this
+    run; that is the measurement, not a second run. Before every run the engine must be idle.
     Runs are written to bench_runs and (only when the conditions match the stored series) to bench_best;
     nothing is written to samples or the rollups, so a benchmark run cannot change a health state.
     Returns (http_code, payload)."""
-    if not BENCH_LOCK.acquire(blocking=False):
+    if not bench_cfg()["enabled"]:
+        # Disabled in config: no run, nothing measured, nothing stored. The refusal is the same shape as the
+        # other bench refusals so the client shows one message key for it.
+        return 403, {"ok": False, "node": node_id, "message_key": "bench.disabled",
+                     "errors": [M("bench.disabled")]}
+    blocked = bench_claim(node_id, profile)
+    if blocked:
         return 429, {"ok": False, "node": node_id, "busy": True, "message_key": "bench.busy",
-                     "errors": [M("bench.busy")],
-                     "active": {"node": BENCH_STATE["node"], "profile": BENCH_STATE["profile"],
-                                "runs": BENCH_STATE["runs"]}}
+                     "errors": [M("bench.busy")], "active": blocked}
     try:
-        BENCH_STATE.update(active=True, node=node_id, profile=str(profile or ""), started=time.time(), runs=0)
         srv = bench_resolve(node_id)
         if not srv:
             return 200, {"ok": True, "node": node_id, "runs": [], "count": 0,
                          "nodes": store.bench_nodes(), "message_key": "bench.no_data",
                          "error": M("bench.no_data")}
+        # The gate is checked before the first prompt, not after. A benchmark on a production engine can
+        # trigger a miner-gate pause; running it while the gate is already paused measures the load around a
+        # frozen GPU. Refuse with bench.gate_paused instead of measuring - read-only from the existing cache,
+        # nothing is started or stopped here (miner control belongs to the dashboard). The check is reached
+        # through a seam so a test can inject a gate state without SSH.
+        warn = miner_gate_state(srv)
+        if warn:
+            return 409, {"ok": False, "node": node_id, "profile": str(profile or ""),
+                         "message_key": warn["key"], "errors": [M(warn["key"], host=warn["params"]["host"])],
+                         "gate": warn}
         res = bench.run_set(srv, profile, bench_in_flight, max_runs=max_runs)
         stored, refused = [], []
         for run in res["runs"]:
@@ -1025,14 +1108,16 @@ def bench_run(node_id, profile, max_runs=None):
                    "warning_params": warn["params"] if warn else None}
         if refused:
             payload["refused"] = refused
-        BENCH_STATE["runs"] = len(res["runs"])
+        with BENCH_LOCK:
+            if node_id in BENCH_ACTIVE:
+                BENCH_ACTIVE[node_id]["runs"] = len(res["runs"])
         return 200, payload
     except Exception as ex:
         log_error(f"bench run {node_id}: {type(ex).__name__}: {ex}")
         return 500, {"ok": False, "errors": [M("bench.failed", e=f"{type(ex).__name__}: {ex}")]}
     finally:
-        BENCH_STATE["active"] = False
-        BENCH_LOCK.release()
+        with BENCH_LOCK:
+            BENCH_ACTIVE.pop(node_id, None)
 
 
 def _cond_text(c):
@@ -1323,7 +1408,7 @@ def import_config(data, allow_privileged):
     new = {k: data.get(k, CFG.get(k)) for k in ("port", "host", "timeout_s", "poll_s", "rediscover_s",
                                                   "scan_ports", "key_files", "machines", "services", "engines",
                                                   "allowed_hosts", "alert_webhook_url", "alert_command",
-                                                  "alert_debounce_s", "history")}
+                                                  "alert_debounce_s", "history", "bench")}
     imp_keys = [k for k in data.get("keys") or [] if isinstance(k, str) and k.strip()]
     if imp_keys:
         new["keys"] = [{"value": k} for k in imp_keys]
@@ -1428,6 +1513,23 @@ def apply_config(new, miners=None):
     hist["retention_s"] = max(60, hist["retention_s"])
     hist["raw_retention_s"] = max(60, min(hist["retention_s"], hist["raw_retention_s"]))
     hist["p95_min_n"] = max(1, min(10000, hist["p95_min_n"]))
+    # B1 bench block: enabled is a switch, not a display filter, so it is validated here and the run route
+    # refuses when it is off. Same rule as history: unknown keys are ignored, unparsable values fall back.
+    bench = dict(BENCH_DEFAULTS)
+    for k, v in (new.get("bench") or CFG.get("bench") or {}).items():
+        if k == "enabled":
+            bench[k] = bool(v)
+        elif k in BENCH_DEFAULTS:
+            try:
+                bench[k] = int(v)
+            except (TypeError, ValueError):
+                pass
+    # The clamps are the cap on the stored value, not a fallback to the default: an out-of-range number is
+    # pulled to the boundary instead of being replaced. A test that asserted "unparsable falls back to the
+    # default" for max_rows was wrong - only an unparsable value keeps the default, and clamping is what makes
+    # a hand-typed 99999 become 500 here. Same rule as the history block above.
+    bench["max_rows"] = min(BENCH_DEFAULTS["max_rows"], max(10, bench["max_rows"]))
+    bench["timeout_s"] = max(1, min(300, bench["timeout_s"]))
     if err:
         return False, err
     restart = int(new.get("port", CFG["port"])) != CFG["port"] or str(new.get("host", CFG["host"])) != CFG["host"]
@@ -1440,7 +1542,7 @@ def apply_config(new, miners=None):
            "key_files": [str(f).strip() for f in new.get("key_files") or [] if str(f).strip()],
            "machines": machines, "services": services,
            "alert_webhook_url": webhook, "alert_command": acmd, "alert_debounce_s": adeb,
-           "history": hist,
+           "history": hist, "bench": bench,
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
            **({"auth": CFG["auth"]} if CFG.get("auth") else {})}
     # CFG_PATH, not ROOT/config.json: a test run with --config must never overwrite the production
@@ -1498,7 +1600,7 @@ class H(BaseHTTPRequestHandler):
             return max(lo, min(hi, int(v))) if v.isdigit() else d
         w = num("w", 1600, 320, 3840)
         dpr = num("dpr", 1, 1, 3)
-        stil, hide = num("stil", 0, 0, 2), num("hideip", 0, 0, 1)
+        stil, hide = num("stil", 0, 0, 3), num("hideip", 0, 0, 1)   # 3 = bridge theme
         mobile = 1 if w <= 640 else 0
         chrome = shutil.which("google-chrome") or shutil.which("chromium")
         node = shutil.which("node")
@@ -1667,8 +1769,8 @@ class H(BaseHTTPRequestHandler):
             return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py or bench.py missing")]})
         try:
             if not node:
-                return self._json(200, {"ok": True, "nodes": store.bench_nodes(), "count": 0, "runs": [],
-                                        "message_key": "bench.no_data"})
+                return self._json(200, {"ok": True, "enabled": bench_cfg()["enabled"], "nodes": store.bench_nodes(),
+                                        "count": 0, "runs": [], "message_key": "bench.no_data"})
             code, payload = bench_run(node, profile or bench.DEFAULT_PROFILE, max_runs=max_rows)
         except Exception as ex:
             log_error(f"bench: {type(ex).__name__}: {ex}")
@@ -1790,7 +1892,8 @@ class H(BaseHTTPRequestHandler):
 
     def _deny(self, p):
         if p.startswith("/api/"):
-            return self._json(401, {"ok": False, "errors": [M("srv.login_required")]})
+            return self._json(401, {"ok": False, "errors": [M("srv.login_required")],
+                                    "message_key": "srv.login_required"})
         self.send_response(302)
         self.send_header("Location", "login")
         self.send_header("Content-Length", "0")
@@ -1880,7 +1983,28 @@ class H(BaseHTTPRequestHandler):
         # B1: bench runs, stored history and export. Read routes: no shell, no miner, no sudo. The run
         # route is the only one that sends a request to an engine, and only under the bench lock.
         if p == "/api/bench":
+            # When the benchmark is disabled in config the list route still answers (the client needs to know
+            # why nothing shows), with message_key bench.disabled instead of a run. No run is possible here.
+            if not bench_cfg()["enabled"] and not query_params(q).get("node"):
+                return self._json(200, {"ok": True, "enabled": False,
+                                        "nodes": store.bench_nodes() if store else [], "count": 0,
+                                        "runs": [], "message_key": "bench.disabled",
+                                        "errors": [M("bench.disabled")]})
             return self._bench(q)
+        if p == "/api/bench/compare":
+            # Comparison across all systems: one row per (node, profile) in the range. Read-only, same range
+            # switch as the history; works while the benchmark is disabled too (stored data stays readable).
+            if store is None:
+                return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+            _, rng, _, _ = self._bench_params(q)
+            try:
+                rows = store.bench_compare(HIST_RANGES[rng])
+            except Exception as ex:
+                log_error(f"bench compare: {type(ex).__name__}: {ex}")
+                return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                                        "message_key": "hist.storage_error"})
+            return self._json(200, {"ok": True, "range": rng, "rows": rows,
+                                    "message_key": None if rows else "bench.no_data"})
         if p == "/api/bench/history":
             return self._bench_history(q)
         if p == "/api/bench/export":
@@ -1986,6 +2110,21 @@ class H(BaseHTTPRequestHandler):
                 log_error(f"bg delete: {type(ex).__name__}: {ex}")
                 return self._json(500, {"ok": False, "errors": [M("srv.bg_write")]})
             return self._json(200, {"ok": True, "name": name})
+        if p == "/api/bench/clear":
+            # Deleting stored runs is a write, so it goes through the same guards as every other POST route:
+            # host allow list, login, Origin. Node is optional - without one the whole bench namespace is
+            # cleared. A confirmation is on the client; nothing here runs a benchmark or touches samples.
+            if store is None:
+                return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+            node = str((body.get("node") or "").strip())[:120]
+            try:
+                out = store.clear_bench(node or None)
+            except Exception as ex:
+                log_error(f"bench clear: {type(ex).__name__}: {ex}")
+                return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                                        "message_key": "hist.storage_error"})
+            return self._json(200, {"ok": True, "node": node or None, "deleted": out,
+                                    "message_key": "bench.cleared"})
         if p == "/api/config":
             if body.get("rev") and body["rev"] != config_rev():
                 return self._json(409, {"ok": False, "errors": [M("srv.stale")], "config": public_config()})

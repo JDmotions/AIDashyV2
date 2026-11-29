@@ -603,9 +603,13 @@ def p95_between(node_id, key, start, end, min_samples=None):
         vals = sorted(r[0] for r in c.execute(
             "SELECT value FROM samples WHERE node_id=? AND key=? AND ts>=? AND ts<?",
             (node_id, key, start, end)))
+        # exact says how the number was built: from the values (a real distribution) or from weighted
+        # bucket percentiles. It is not the min_samples threshold - a window inside raw retention that read
+        # every value is exact even when it stays below min_samples and answers None. The UI shows "≈" only
+        # when something was actually approximated, so this flag must not carry the threshold meaning.
+        level = _level_for(max(0, end - start), _opts["max_points"])
         if len(vals) >= n_min:
             return _quantile(vals, P95_Q), len(vals), True
-        level = _level_for(max(0, end - start), _opts["max_points"])
         if level == "raw":
             return None, len(vals), True
         rows = c.execute("SELECT p95, n FROM rollups WHERE level=? AND node_id=? AND key=? AND bucket>=? AND bucket<?",
@@ -750,6 +754,70 @@ def bench_best(node_id=None, profile=None, conditions=None):
                 "stored": {k: rows[0][k] for k in BENCH_COND_KEYS},
                 "requested": {k: conditions.get(k) for k in BENCH_COND_KEYS}}
     return {"rows": rows, "comparable": True, "message_key": None}
+
+
+def clear_bench(node_id=None):
+    """Delete stored benchmark rows. With a node only that node's runs and its best row go; without one the
+    whole bench namespace goes. The bench tables are a separate namespace, so this never touches samples or
+    rollups and cannot change a health state. Returns the counts it deleted. Not called by the sampler:
+    an explicit call only, from the config page through the route."""
+    with _db() as c:
+        if node_id:
+            runs = c.execute("DELETE FROM bench_runs WHERE node_id=?", (str(node_id),)).rowcount
+            best = c.execute("DELETE FROM bench_best WHERE node_id=?", (str(node_id),)).rowcount
+        else:
+            runs = c.execute("DELETE FROM bench_runs").rowcount
+            best = c.execute("DELETE FROM bench_best").rowcount
+    return {"runs": runs, "bests": best}
+
+
+def _median(vals):
+    """Median of the given numbers (stdlib only), None for none. Used for the comparison because one outlier
+    run must not move the value two systems are compared by - a mean would."""
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return None
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+
+
+def bench_compare(window_s=None, now=None, limit=200):
+    """One row per (node, profile) over the stored runs in the window: run counts, median and best of
+    decode/prefill, median and best (lowest) TTFT, last run. Only successful runs carry measurements; failed
+    runs are counted (n_failed) so an unstable engine is visible instead of hidden. Profiles stay apart: a
+    sequential series and an agentic-xN series are different measurements, the caller groups by profile.
+    prompt_hash comes with the row: rows of one profile with different hashes are different series."""
+    now = min(int(now or time.time()), int(time.time()))
+    sql = ("SELECT node_id, profile, prompt_hash, ts, ttft_s, prefill_tok_s, decode_tok_s, ok FROM bench_runs")
+    args = []
+    if window_s:
+        sql += " WHERE ts>=? AND ts<=?"
+        args += [now - int(window_s), now]
+    sql += " ORDER BY ts"
+    with _db() as c:
+        rows = c.execute(sql, args).fetchall()
+    groups = {}
+    for node, prof, ph, ts, ttft, pre, dec, ok in rows:
+        g = groups.setdefault((node, prof, ph), {"node_id": node, "profile": prof, "prompt_hash": ph,
+                                                 "n": 0, "n_failed": 0, "last_ts": 0,
+                                                 "_ttft": [], "_pre": [], "_dec": []})
+        g["last_ts"] = max(g["last_ts"], int(ts))
+        if not ok:
+            g["n_failed"] += 1
+            continue
+        g["n"] += 1
+        g["_ttft"].append(ttft); g["_pre"].append(pre); g["_dec"].append(dec)
+    out = []
+    for g in groups.values():
+        dec = [x for x in g.pop("_dec") if x is not None]
+        pre = [x for x in g.pop("_pre") if x is not None]
+        ttft = [x for x in g.pop("_ttft") if x is not None]
+        g.update(decode_med=_median(dec), decode_best=max(dec) if dec else None,
+                 prefill_med=_median(pre), prefill_best=max(pre) if pre else None,
+                 ttft_med=_median(ttft), ttft_best=min(ttft) if ttft else None)
+        out.append(g)
+    out.sort(key=lambda r: (r["profile"], -(r["decode_med"] or 0), r["node_id"]))
+    return out[:int(limit)]
 
 
 def bench_nodes(limit=200):

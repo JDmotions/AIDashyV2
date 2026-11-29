@@ -105,6 +105,13 @@ button:hover{color:var(--ink);border-color:var(--accent)}
 .bench-bar button.on{color:var(--ink);border-color:var(--accent)}
 .bench-bar select{background:var(--inset);border:1px solid var(--line2);border-radius:8px;color:var(--ink);padding:5px 8px;font:12px var(--font)}
 #benchRuns{margin-top:14px}
+#benchCmp th[data-sort]{cursor:pointer;user-select:none}
+#benchCmp th[data-sort].on{color:var(--accent)}
+#benchCmp td.top{font-weight:700;color:var(--ok)}
+#benchCmp .bar{display:inline-block;height:6px;border-radius:3px;background:var(--accent);vertical-align:middle;margin-left:6px;opacity:.7}
+#benchCmp .grp,#benchRuns .grp{margin:12px 0 4px;font-weight:600}
+.bench-ag{display:inline-flex;gap:4px;padding:2px 4px;border:1px dashed var(--warn,#e0a030);border-radius:6px}
+#bBenchAgentic{color:var(--warn,#e0a030)}
 /* ---- Collapsible header + auto-hide on scroll ---- */
 header{transition:transform .25s ease}
 .hdtog{display:none;margin-left:auto;padding:4px 10px;font-size:13px;line-height:1}
@@ -184,6 +191,48 @@ header{transition:transform .25s ease}
   body.tabbed #tabs{padding:3px max(8px,env(safe-area-inset-left)) calc(3px + env(safe-area-inset-bottom))}
   #tabs button{flex-direction:row;justify-content:center;gap:6px;padding:7px 4px}
 }
+/* ---- Bridge theme: body.th-bridge - starship-console look. Original styling: black field, rounded
+   elbow frames, pill buttons, condensed upper-case type, segmented header bar. No logos, no insignia,
+   no names of any franchise - colours and shapes only. Local font stack only (no web font fetch). ---- */
+body.th-bridge{--b1:#f5a742;--b2:#cc99cc;--b3:#9999ff;--b4:#ffcc99;--b5:#cc6666;--b6:#6688cc;
+  --bg:#000;--side:#000;--card:#000;--inset:#07070c;--fill:#14141c;--track:#1d1d28;--line:#1f1f2b;--line2:#33334a;
+  --ink:#ffe6cc;--soft:#f0d8c0;--muted:#b9a7c9;--accent:var(--b1);--accent-t:var(--b4);
+  --info:var(--b3);--ok:#99cc66;--warn:var(--b1);--bad:var(--b5);
+  --c-maya:var(--b2);--c-basalt:var(--b3);--c-strata:var(--b4);
+  background:#000}
+/* no narrow font stack: none of the condensed faces is installed by default, and the fallback that exists
+   (Arial Narrow -> Liberation Sans Narrow) is a horizontally squeezed Arial that reads vertically stretched.
+   The console character comes from upper case + tracking on headings and buttons, on the normal page font. */
+body.th-bridge header{background:#000;backdrop-filter:none;border:none;border-left:64px solid var(--b1);
+  border-bottom:12px solid var(--b1);border-bottom-left-radius:44px;margin:8px 8px 14px;position:sticky}
+body.th-bridge header::after{content:"";position:absolute;right:0;bottom:-12px;width:38%;height:12px;
+  background:repeating-linear-gradient(90deg,var(--b2) 0 70px,#000 70px 76px,var(--b3) 76px 120px,#000 120px 126px,var(--b4) 126px 210px,#000 210px 216px)}
+body.th-bridge h1{text-transform:uppercase;color:var(--b1);letter-spacing:1.5px}
+body.th-bridge h1 small,body.th-bridge .kpi span{color:var(--b2)}
+body.th-bridge .card{background:#000;border:none;border-left:20px solid var(--nc,var(--b2));border-top:9px solid var(--nc,var(--b2));
+  border-radius:30px 0 0 0;padding:14px 16px 16px 18px}
+body.th-bridge .card::before{display:none}
+body.th-bridge .sec{color:var(--b1);border-bottom:2px solid var(--b6);font-weight:600;letter-spacing:1.2px}
+body.th-bridge button{background:var(--b3);color:#000;border:none;border-radius:999px;text-transform:uppercase;
+  font-family:var(--font);font-weight:600;letter-spacing:.6px;padding:5px 14px}
+body.th-bridge button:hover:not([disabled]){background:var(--b4)}
+body.th-bridge button.on,body.th-bridge button.primary{background:var(--b1);color:#000}
+body.th-bridge button[disabled]{background:#2a2a3a;color:#6a6a80}
+body.th-bridge #bBenchAgentic{background:var(--b5);color:#000}
+body.th-bridge .bench-ag{border-color:var(--b5)}
+body.th-bridge select,body.th-bridge .bench-bar select{background:#000;border:2px solid var(--b2);border-radius:999px;color:var(--ink);font-family:var(--font)}
+body.th-bridge table th{background:transparent;color:var(--b1);text-transform:uppercase;letter-spacing:1px;border-bottom:2px solid var(--b6)}
+body.th-bridge table td{border-bottom:1px solid #1a1a26}
+body.th-bridge .nh a{border:none;background:var(--b2);color:#000;text-transform:uppercase}
+body.th-bridge .dot{box-shadow:0 0 6px currentColor}
+body.th-bridge #benchCmp .bar{background:var(--b1);opacity:1;border-radius:0 3px 3px 0}
+body.th-bridge.tabbed #tabs{background:#000;border-top:8px solid var(--b1)}
+body.th-bridge #tabs button{border-radius:999px}
+@media (max-width:640px){
+  body.th-bridge header{border-left-width:22px;border-bottom-width:8px;border-bottom-left-radius:22px;margin:4px 4px 10px}
+  body.th-bridge header::after{bottom:-8px;height:8px;width:45%}
+  body.th-bridge .card{border-left-width:10px;border-top-width:6px;border-radius:18px 0 0 0;padding-left:12px}
+}
 /* ---- Vice themes: body.th-grad (gradient) / body.th-img (image) ---- */
 body.th-grad,body.th-img{--card:rgba(24,12,40,.62);--inset:rgba(18,10,30,.55);--line:rgba(255,80,170,.2);--accent:#ff2d95;--accent-t:#ff9ccf}
 body.th-grad::before,body.th-img::before{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none}
@@ -262,6 +311,8 @@ body.th-grad table th,body.th-img table th,body.th-cus table th{background:trans
   <div class="card" id="bench" style="--nc:var(--accent)">
     <div class="sec"><span data-i18n="bench.title"></span> <span class="scope" data-i18n="bench.hint"></span></div>
     <div class="bench-bar" id="benchBar" data-sig=""></div>
+    <div class="sub" id="benchMsg" aria-live="polite"></div>
+    <div id="benchCmp"></div>
     <div id="benchBest"></div>
     <div id="benchRuns"></div>
   </div>
@@ -269,7 +320,13 @@ body.th-grad table th,body.th-img table th,body.th-cus table th{background:trans
 </main>
 <nav id="tabs"></nav>
 <script>
-const colorOf=d=>d.color||"var(--accent)";
+// Bridge theme: node colours come from the console palette (by position, stable and distinct), not the
+// server's per-node hex - a neon green next to the palette would break the look.
+const BRIDGE_PAL=["var(--b2)","var(--b4)","var(--b3)","var(--b1)","var(--b6)","var(--b5)"];
+const colorOf=d=>{
+  if(document.body.classList.contains("th-bridge")){
+    const i=(LAST?.nodes||[]).findIndex(x=>x&&x.id===d.id); return BRIDGE_PAL[(i<0?0:i)%BRIDGE_PAL.length];}
+  return d.color||"var(--accent)";};
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const n=(v,d=0)=>v==null||isNaN(v)?"–":Number(v).toLocaleString(I18N.locale,{maximumFractionDigits:d,minimumFractionDigits:d});
@@ -450,12 +507,21 @@ function requests(nodes){
 const BENCH_RANGES=["1h","24h","7d","30d"];
 let BENCH=null, BENCH_HIST=null, BENCH_NODE="", BENCH_LISTED=false, BENCH_REQ=0;
 let BENCH_RANGE=BENCH_RANGES.includes(localStorage.getItem("cd_bench_range")||"")?localStorage.getItem("cd_bench_range"):"1h";
-const benchNodes=()=>(BENCH?.nodes||[]).filter(x=>typeof x==="string"&&x);
+const benchNodes=()=>{const s=new Set((BENCH?.nodes||[]).filter(x=>typeof x==="string"&&x));
+  for(const d of LAST?.nodes||[]) if(d&&d.online&&typeof d.id==="string"&&d.id) s.add(d.id);
+  return [...s].sort();};
+const BENCH_RUNNING=new Set();   // node ids with a run started from this page (other hosts run in parallel)
+let BENCH_AG_N=[2,4,8].includes(+localStorage.getItem("cd_bench_ag_n"))?+localStorage.getItem("cd_bench_ag_n"):4;
+// The switch is a server state, not a browser setting: the list route answers with an explicit `enabled`,
+// and with message_key bench.disabled when it is off. Only an explicit answer counts - an empty BENCH (a
+// server without B1, or a failed fetch) is not treated as "enabled", so nothing is shown that the server
+// would refuse anyway.
+const benchEnabled=()=>Boolean(BENCH?.enabled);
 function setBenchRange(r){                       // a click re-reads only the history endpoint
   if(!BENCH_RANGES.includes(r)) return;
   BENCH_RANGE=r; try{localStorage.setItem("cd_bench_range",r)}catch(e){}
   BENCH_HIST=null;                               // never show the previous range under the new button
-  renderBench(); loadBenchHistory();             // no reload, no other fetch
+  renderBench(); loadBenchHistory(); loadBenchCompare();   // the range applies to the comparison too
 }
 async function loadBenchList(force){
   if(BENCH_LISTED&&!force) return;
@@ -465,10 +531,63 @@ async function loadBenchList(force){
     if(r.status===401){location.href="login";return;}
     BENCH=await r.json();                        // 404/HTML from a server without B1 -> {}
   }catch(e){BENCH={}}
+  loadBenchCompare();                            // stored data stays comparable even while disabled
+  if(!benchEnabled()){renderBench();return;}     // disabled: no history fetch, nothing to show
   const nodes=benchNodes();
   if(!nodes.includes(BENCH_NODE)){BENCH_NODE=nodes[0]||"";BENCH_HIST=null;}
   renderBench();
+  // applyTabs is called by render() on every tick, but the first bench read happens after that tick, so the
+  // tab list has to be rebuilt here too - otherwise a newly enabled bench would stay hidden until the next poll.
+  applyTabs();
   loadBenchHistory();
+}
+// Comparison across systems (/api/bench/compare): grouped by profile, sortable, not in arrival order.
+let BENCH_CMP=null, BENCH_SORT=localStorage.getItem("cd_bench_sort")||"decode_med";
+const BENCH_SORT_ASC=new Set(["ttft_med"]);     // lower is better for TTFT
+async function loadBenchCompare(){
+  try{
+    const r=await fetch(`api/bench/compare?range=${encodeURIComponent(BENCH_RANGE)}`,{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    BENCH_CMP=await r.json();
+  }catch(e){BENCH_CMP=null;}
+  renderBenchCompare();
+}
+function renderBenchCompare(){
+  const el=$("#benchCmp"); if(!el) return;
+  const rows=(BENCH_CMP&&Array.isArray(BENCH_CMP.rows))?BENCH_CMP.rows:[];
+  const head=`<div class="sec">${esc(t("bench.cmp_title"))} <span class="scope">${esc(t("bench.cmp_note"))}</span></div>`;
+  if(!rows.length){el.innerHTML=head+`<div class="sub">${esc(t("bench.no_data"))}</div>`;return;}
+  const groups=new Map();
+  for(const r of rows){const k=r.profile+"#"+r.prompt_hash; if(!groups.has(k)) groups.set(k,[]); groups.get(k).push(r);}
+  const cols=[["node_id","col_node"],["decode_med","cmp_decode_med"],["decode_best","cmp_decode_best"],
+              ["prefill_med","cmp_prefill_med"],["ttft_med","cmp_ttft_med"],["n","runs"],["last_ts","cmp_last"]];
+  const key=BENCH_SORT, asc=BENCH_SORT_ASC.has(key)||key==="node_id";
+  const val=(r,k)=>r[k]==null?(asc?Infinity:-Infinity):r[k];
+  let h=head;
+  // normal (sequential) groups first, then agentic by concurrency
+  const order=[...groups.keys()].sort((a,b)=>(a.startsWith("agentic")-b.startsWith("agentic"))||a.localeCompare(b,undefined,{numeric:true}));
+  for(const k of order){
+    const g=groups.get(k).slice().sort((a,b)=>key==="node_id"?benchLabel(a.node_id).localeCompare(benchLabel(b.node_id))
+      :(asc?val(a,key)-val(b,key):val(b,key)-val(a,key)));
+    const prof=g[0].profile, ag=prof.startsWith("agentic-x");
+    const top={decode_med:Math.max(...g.map(r=>r.decode_med??-1)),decode_best:Math.max(...g.map(r=>r.decode_best??-1)),
+               prefill_med:Math.max(...g.map(r=>r.prefill_med??-1)),ttft_med:Math.min(...g.map(r=>r.ttft_med??Infinity))};
+    h+=`<div class="grp">${esc(ag?t("bench.cmp_grp_agentic",{n:prof.slice(9)}):t("bench.cmp_grp_seq",{p:prof}))}</div>`
+      +`<table><tr>${cols.map(([c,l])=>`<th data-sort="${c}" class="${c===key?"on":""}">${esc(t("bench."+l))}${c===key?(asc?" ▲":" ▼"):""}</th>`).join("")}</tr>`;
+    for(const r of g){
+      const cell=(k,txt)=>`<td class="${r[k]!=null&&r[k]===top[k]&&g.length>1?"top":""}">${txt}</td>`;
+      const bar=top.decode_med>0&&r.decode_med!=null?`<span class="bar" style="width:${Math.round(60*r.decode_med/top.decode_med)}px"></span>`:"";
+      h+=`<tr><td>${benchLabelH(r.node_id)}</td>`
+        +cell("decode_med",(r.decode_med!=null?n(r.decode_med,1):"–")+bar)
+        +cell("decode_best",r.decode_best!=null?n(r.decode_best,1):"–")
+        +cell("prefill_med",r.prefill_med!=null?n(r.prefill_med,1):"–")
+        +cell("ttft_med",r.ttft_med!=null?n(r.ttft_med*1000,0)+" ms":"–")
+        +`<td>${n(r.n)}${r.n_failed?` <span class="sub">(+${n(r.n_failed)} ✕)</span>`:""}</td>`
+        +`<td>${r.last_ts?esc(new Date(r.last_ts*1000).toLocaleString(I18N.locale)):"–"}</td></tr>`;
+    }
+    h+="</table>";
+  }
+  el.innerHTML=h;
 }
 async function loadBenchHistory(){
   const req=++BENCH_REQ, node=BENCH_NODE, rng=BENCH_RANGE;
@@ -485,20 +604,34 @@ async function loadBenchHistory(){
 }
 // Node ids, profile names and error strings are server data: every value goes through esc()
 function renderBench(){
+  const card=$("#bench");
+  if(!benchEnabled()){
+    // Disabled in config: the page is hidden on phones (tabList) and here for desktop. Nothing is fetched
+    // for it, so a disabled benchmark shows no stale content from an earlier enabled state.
+    card.hidden=true; return;
+  }
+  card.hidden=false;
   const nodes=benchNodes();
   const bar=$("#benchBar");
-  const sig=nodes.join("|")+"#"+I18N.locale+"#"+BENCH_RANGE+"#"+BENCH_NODE;
+  const sig=nodes.join("|")+"#"+HIDE+"#"+I18N.locale+"#"+BENCH_RANGE+"#"+BENCH_NODE+"#"+[...BENCH_RUNNING].join(",")+"#"+BENCH_AG_N+"#"+benchOnline().join(",");
   if(bar.dataset.sig!==sig){                     // rebuilt only when the bar would change
     bar.dataset.sig=sig;
-    const sel=nodes.length?`<select id="benchNode">${nodes.map(id=>`<option value="${esc(id)}"${id===BENCH_NODE?" selected":""}>${esc(id)}</option>`).join("")}</select>`:`<span class="sub">${esc(t("bench.no_data"))}</span>`;
+    const sel=nodes.length?`<select id="benchNode">${nodes.map(id=>`<option value="${esc(id)}"${id===BENCH_NODE?" selected":""}>${benchLabelH(id)}</option>`).join("")}</select>`:`<span class="sub">${esc(t("bench.no_data"))}</span>`;
     // title set here, not via data-i18n-title: i18nApply() runs before this rebuild, so the new
     // button would never get it. Disabled without a node: the export is per node.
     bar.innerHTML=sel+`<span class="scope">${esc(t("hist.title"))}</span>`
       +BENCH_RANGES.map(r=>`<button class="${r===BENCH_RANGE?"on":""}" data-range="${r}">${esc(t("hist.range_"+r))}</button>`).join("")
-      +`<button id="bBenchExport" title="${esc(nodes.length?t("bench.export_title"):t("bench.export_no_node"))}" style="margin-left:auto"${BENCH_NODE?"":" disabled"}>${esc(t("bench.export"))}</button>`;
+      +`<button id="bBenchAll" title="${esc(t("bench.all_title"))}" style="margin-left:auto"${benchOnline().length?"":" disabled"}>${esc(t("bench.all"))}</button>`
+      +`<button id="bBenchRun" class="primary" title="${esc(t("bench.run_title"))}"${BENCH_NODE&&!BENCH_RUNNING.has(BENCH_NODE)?"":" disabled"}>${esc(t(BENCH_RUNNING.has(BENCH_NODE)?"bench.running":"bench.run"))}</button>`
+      // Agentic is an extra, visibly apart: N concurrent requests on ONE engine, its own series (agentic-xN)
+      +`<span class="bench-ag"><select id="benchAgN" title="${esc(t("bench.agentic_n_title"))}">${[2,4,8].map(n=>`<option value="${n}"${n===BENCH_AG_N?" selected":""}>×${n}</option>`).join("")}</select>`
+      +`<button id="bBenchAgentic" title="${esc(t("bench.agentic_title"))}"${BENCH_NODE&&!BENCH_RUNNING.has(BENCH_NODE)?"":" disabled"}>⚡ ${esc(t("bench.agentic"))}</button></span>`
+      +`<button id="bBenchExport" title="${esc(nodes.length?t("bench.export_title"):t("bench.export_no_node"))}"${BENCH_NODE?"":" disabled"}>${esc(t("bench.export"))}</button>`;
   }
+  renderBenchCompare();
   renderBenchBest();
   renderBenchRuns();
+  benchStatusRender();
 }
 // Text for a message key with the params the route sends next to it
 function benchMsg(mk,h){
@@ -514,7 +647,7 @@ function renderBenchBest(){
   const cols=["col_node","col_profile","best_prefill","best_decode","runs"];
   let h=head+(BENCH_HIST.comparable===false?`<div class="sub">${esc(benchMsg("bench.not_comparable",BENCH_HIST))}</div>`:"")
     +`<table><tr>${cols.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
-  for(const r of rows) h+=`<tr><td>${esc(r.node_id)}</td><td>${esc(r.profile)}</td>`
+  for(const r of rows) h+=`<tr><td>${benchLabelH(r.node_id)}</td><td>${esc(r.profile)}</td>`
     +`<td class="best">${r.best_prefill_tok_s!=null?n(r.best_prefill_tok_s,1):"–"}</td>`
     +`<td class="best">${r.best_decode_tok_s!=null?n(r.best_decode_tok_s,1):"–"}</td>`
     +`<td>${r.runs!=null?n(r.runs):"–"}</td></tr>`;
@@ -524,17 +657,22 @@ function renderBenchRuns(){
   const el=$("#benchRuns");
   const mk=(BENCH_HIST&&BENCH_HIST.message_key)||"bench.no_data";
   el.innerHTML=`<div class="sec">${esc(t("hist.title"))}</div>`;
-  const rows=[...((BENCH_HIST&&BENCH_HIST.runs)||[])]
-    .sort((a,b)=>(b.ts||0)-(a.ts||0));           // newest first; missing ts keeps the given order
+  // grouped by profile (sequential first, agentic after), newest first inside a group - not arrival order
+  const rows=[...((BENCH_HIST&&BENCH_HIST.runs)||[])].sort((a,b)=>{
+    const pa=String(a.profile||""),pb=String(b.profile||"");
+    return (pa.startsWith("agentic")-pb.startsWith("agentic"))||pa.localeCompare(pb,undefined,{numeric:true})||(b.ts||0)-(a.ts||0);});
   if(!rows.length){el.insertAdjacentHTML("beforeend",`<div class="sub">${esc(benchMsg(mk,BENCH_HIST))}</div>`);return;}
   const head=["col_node","col_profile","col_ttft","col_prefill","col_decode","col_tokens","col_wall","col_status"];
   let h=`<table><tr>${head.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
+  let lastProf=null;
   for(const r of rows){
+    if(r.profile!==lastProf){lastProf=r.profile;
+      h+=`<tr><td colspan="${head.length}" class="grp">${esc(String(r.profile||"").startsWith("agentic-x")?t("bench.cmp_grp_agentic",{n:String(r.profile).slice(9)}):t("bench.cmp_grp_seq",{p:r.profile??""}))}</td></tr>`;}
     const ok=r.ok===1||r.ok===true;
     // B1 stores refusal reasons as i18n keys (bench.engine_busy); translate known keys with the
     // params they can carry ({e} for bench.error/failed), show every other error text as delivered
     const err=r.error||null, known=!!(err&&(I18N.dict[err]??I18N.fallback[err])!=null);
-    h+=`<tr><td>${esc(r.node_id??BENCH_NODE)}</td><td>${esc(r.profile??"")}</td>`
+    h+=`<tr><td>${benchLabelH(r.node_id??BENCH_NODE)}</td><td>${esc(r.profile??"")}</td>`
       +`<td>${r.ttft_s!=null?n(r.ttft_s*1000,1)+" ms":"–"}</td>`
       +`<td>${r.prefill_tok_s!=null?n(r.prefill_tok_s,1):"–"}</td>`
       +`<td>${r.decode_tok_s!=null?n(r.decode_tok_s,1):"–"}</td>`
@@ -565,14 +703,75 @@ async function exportBench(btn){
   }catch(e){alert(t("bench.export_failed",{err:e.message||e}))}
   finally{btn.disabled=false;}                   // also after 401/redirect or a thrown error
 }
+// Status per node: with "all" several runs report at once, so the status line holds one line per node.
+const BENCH_MSG=new Map();
+function benchStatusRender(){$("#benchMsg").innerHTML=[...BENCH_MSG].map(([n,x])=>`<div>${benchLabelH(n)}: ${esc(x)}</div>`).join("");}
+function benchStatus(node,text){BENCH_MSG.set(node,text);benchStatusRender();}
+const benchHost=id=>String(id).split("@").pop().replace(/:[^:]*$/,"");   // same slot key as server bench_host()
+// Display form of a node id. The id carries the host IP; with "hide IPs" on it shows the machine name (or
+// the masked host, same mask as ip()). The id itself stays the value of every request - only the text changes.
+function benchLabel(id){
+  const s=String(id??""); if(!HIDE) return s;
+  const at=s.indexOf("@"), svc=at>=0?s.slice(0,at+1):"", rest=at>=0?s.slice(at+1):s;
+  const host=rest.replace(/:[^:]*$/,""), port=rest.slice(host.length);
+  const nd=(LAST?.nodes||[]).find(d=>d&&d.id===s), name=nd&&nd.name&&nd.name!==host?nd.name:null;
+  return svc+(name||('•••.•••.•.'+host.split('.').pop().replace(/./g,'•')))+port;
+}
+const benchLabelH=id=>esc(benchLabel(id));
+const benchOnline=()=>(LAST?.nodes||[]).filter(d=>d&&d.online&&typeof d.id==="string"&&d.id).map(d=>d.id);
+// One run on one node, no confirm (the caller asked). Returns when the run is finished or refused.
+async function benchRunNode(node,profile){
+  if(BENCH_RUNNING.has(node)) return;
+  BENCH_RUNNING.add(node); benchStatus(node,t("bench.running")); renderBench();
+  try{
+    const r=await fetch(`api/bench?node=${encodeURIComponent(node)}${profile?`&profile=${encodeURIComponent(profile)}`:""}`,{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    const d=await r.json().catch(()=>({}));
+    const parts=[];
+    if(Array.isArray(d.errors)&&d.errors.length) parts.push(d.errors.join(", "));
+    else if(d.message_key) parts.push(t(d.message_key));
+    if(d.ok&&d.stored!=null) parts.unshift(t("bench.run_done",{n:d.stored,total:d.count??d.stored}));
+    const agg=(d.rounds||[]).map(x=>x.aggregate_tok_s).filter(x=>x!=null);
+    if(agg.length) parts.push(t("bench.agentic_done",{n:d.concurrency??"",tok:Math.max(...agg).toFixed(1)}));
+    if(d.warning_key) parts.push(t(d.warning_key,d.warning_params||{}));
+    benchStatus(node,parts.join(" – ")||("HTTP "+r.status));
+  }catch(e){benchStatus(node,t("bench.failed",{e:e.message||e}));}
+  finally{BENCH_RUNNING.delete(node); renderBench();}
+}
+async function runBench(agentic){
+  const node=BENCH_NODE; if(!node||BENCH_RUNNING.has(node)) return;
+  const n=BENCH_AG_N, profile=agentic?`agentic-x${n}`:"";
+  const lbl=benchLabel(node);
+  if(!confirm(agentic?t("bench.agentic_confirm",{node:lbl,n}):t("bench.run_confirm",{node:lbl}))) return;
+  await benchRunNode(node,profile); await loadBenchList(true);
+}
+// All online engines, normal mode: hosts in parallel, engines on the same host one after the other - the
+// server allows one run per host, so starting them together would only produce bench.busy refusals.
+async function runBenchAll(){
+  const groups=new Map();
+  for(const id of benchOnline()){ if(BENCH_RUNNING.has(id)) continue;
+    const h=benchHost(id); if(!groups.has(h)) groups.set(h,[]); groups.get(h).push(id); }
+  const total=[...groups.values()].reduce((m,g)=>m+g.length,0);
+  if(!total){alert(t("bench.all_none"));return;}
+  if(!confirm(t("bench.all_confirm",{n:total,hosts:groups.size}))) return;
+  BENCH_MSG.clear();
+  await Promise.all([...groups.values()].map(async ids=>{for(const id of ids) await benchRunNode(id,"");}));
+  await loadBenchList(true);
+}
 // Delegation on the card (it is re-rendered), like F1: no inline handler strings
 $("#bench").addEventListener("click",e=>{
   const rb=e.target.closest("button[data-range]");
   if(rb) return setBenchRange(rb.dataset.range);
+  const sh=e.target.closest("#benchCmp th[data-sort]");
+  if(sh){BENCH_SORT=sh.dataset.sort;localStorage.setItem("cd_bench_sort",BENCH_SORT);return renderBenchCompare();}
+  if(e.target.closest("#bBenchAll")) return runBenchAll();
+  if(e.target.closest("#bBenchRun")) return runBench(false);
+  if(e.target.closest("#bBenchAgentic")) return runBench(true);
   const eb=e.target.closest("#bBenchExport");
   if(eb) exportBench(eb);
 });
 $("#bench").addEventListener("change",e=>{
+  if(e.target.id==="benchAgN"){BENCH_AG_N=+e.target.value;localStorage.setItem("cd_bench_ag_n",BENCH_AG_N);renderBench();return;}
   if(e.target.id==="benchNode"){BENCH_NODE=e.target.value;BENCH_HIST=null;renderBench();loadBenchHistory();}
 });
 
@@ -636,10 +835,15 @@ let TAB=QP.get("tab")||localStorage.getItem("cd_tab")||"ov";
 const tabsOn=()=>MOB.matches&&!QP.has("alle");
 function tabList(){const L=[{id:"ov",name:t("tab.overview"),c:"var(--accent)"}];
   for(const d of LAST?.nodes||[]) L.push({id:d.id,name:d.name,c:colorOf(d),busy:isBusy(d),off:!d.online});
-  L.push({id:"tab",name:t("tab.tables"),c:"var(--accent)"}); L.push({id:"bench",name:t("tab.bench"),c:"var(--accent)"}); return L;}
+  L.push({id:"tab",name:t("tab.tables"),c:"var(--accent)"});
+  // The bench tab follows the config switch, not a local preference: a disabled benchmark is hidden here and
+  // refuses a run on the server. BENCH comes from the list route, which answers with message_key
+  // bench.disabled when the switch is off - that is how the page learns the state without a second fetch.
+  if(benchEnabled()) L.push({id:"bench",name:t("tab.bench"),c:"var(--accent)"}); return L;}
 function applyTabs(){
   const on=tabsOn(); document.body.classList.toggle("tabbed",on);
-  const L=tabList(); if(!L.some(t=>t.id===TAB)) TAB="ov";
+  const L=tabList(); if(!L.some(t=>t.id===TAB)) TAB="ov";   // a disabled bench cannot be the active tab
+  document.body.classList.toggle("tab-ov",on&&TAB==="ov");
   document.body.classList.toggle("tab-ov",on&&TAB==="ov");
   $("#total").classList.toggle("tab-off",on&&TAB!=="ov");
   $("#wide").classList.toggle("tab-off",on&&TAB!=="tab");
@@ -679,7 +883,7 @@ $("#bShot").onclick=async()=>{const b=$("#bShot");b.disabled=true;b.textContent=
 // cd_theme stores the theme KEY, not an index: custom entries make the list length vary, so a
 // stored index could point at the wrong theme after add/delete. A pre-v2 numeric cd_theme held
 // the index into the built-in order ["off","grad","palms"] and is migrated once to its key.
-const BG_OLD=["off","grad","palms"];
+const BG_OLD=["off","grad","palms","bridge"];   // ?stil=<index>, also used by server-side shots
 // custom gradient strings are editor-built; this shape is all index.html will ever apply
 // (inserted via element.style.background, never innerHTML, so no XSS path either way)
 const bgGradOk=s=>typeof s==="string"&&/^linear-gradient\(-?\d+deg(, ?#[0-9a-f]{6}){2,3}\)\s*$/.test(s);
@@ -695,11 +899,11 @@ function rebuildThemes(){
   const srv=BG_SERVER?BG_SRVS.filter(n=>typeof n==="string").map(n=>({key:"srv:"+n,
     label:String(n).replace(/^bg-/,"").replace(/\.[a-z0-9]+$/i,""),src:"bg/"+encodeURIComponent(n)})):[];
   THEMES=[{key:"off",t:"style.off",cls:""},{key:"grad",t:"style.grad",cls:"th-grad"},
-    {key:"palms",t:"style.palms",cls:"th-img"}].concat(loc,srv);
+    {key:"palms",t:"style.palms",cls:"th-img"},{key:"bridge",t:"style.bridge",cls:"th-bridge"}].concat(loc,srv);
 }
 function setTheme(key,persist=true){
   const e=THEMES.find(t=>t.key===key)||THEMES[0]; TH=e.key;
-  document.body.classList.remove("th-grad","th-img","th-cus");
+  document.body.classList.remove("th-grad","th-img","th-cus","th-bridge");
   const ov=$("#cusbgbg");
   if(e.cls!==undefined){ if(e.cls)document.body.classList.add(e.cls); ov.style.background="";
     $("#bTheme").textContent=t("btn.style",{name:t(e.t)}); }
@@ -708,10 +912,10 @@ function setTheme(key,persist=true){
     $("#bTheme").textContent=t("btn.style",{name:e.label}); }
   if(persist)try{localStorage.setItem("cd_theme",TH)}catch(e){alert(t("cfg.bg_quota"))}
 }
-// server-side shots render ?stil=<built-in index 0..2>; custom themes are browser-local, so map
+// server-side shots render ?stil=<built-in index 0..3>; custom themes are browser-local, so map
 // them to the closest built-in (image → palms, gradient → gradient) for the capture
 function shotStil(){const e=THEMES.find(t=>t.key===TH)||THEMES[0];
-  return e.cls==="th-grad"?1:e.cls==="th-img"?2:e.grad!=null?1:e.src?2:0}
+  return e.cls==="th-grad"?1:e.cls==="th-img"?2:e.cls==="th-bridge"?3:e.grad!=null?1:e.src?2:0}
 let WANTED=String(QP.get("stil")??localStorage.getItem("cd_theme")??"0");
 if(/^-?\d+$/.test(WANTED)) WANTED=BG_OLD[+WANTED]||BG_OLD[0];   // migrate old numeric cd_theme/?stil=
 let TH=WANTED;
@@ -719,7 +923,7 @@ rebuildThemes();
 const wantedKnown=THEMES.some(t=>t.key===WANTED);
 TH=wantedKnown?WANTED:THEMES[0].key;          // unknown/deleted key → first built-in
 setTheme(TH,wantedKnown);                     // do not persist the fallback: the probe may still deliver WANTED
-$("#bTheme").onclick=()=>{const i=THEMES.findIndex(t=>t.key===TH);setTheme(THEMES[(i+1)%THEMES.length].key)};
+$("#bTheme").onclick=()=>{const i=THEMES.findIndex(t=>t.key===TH);setTheme(THEMES[(i+1)%THEMES.length].key);render();};   // node colours depend on the theme
 (async()=>{ // server-mode probe: 200/401/403 mean the endpoint exists, 404/error → local fallback
   try{const r=await fetch("api/bg");BG_SERVER=[200,401,403].includes(r.status);
     if(BG_SERVER&&r.status===200){try{const d=await r.json();BG_SRVS=Array.isArray(d)?d:[]}catch(e){}}
@@ -749,6 +953,13 @@ document.addEventListener("visibilitychange",()=>{if(DEMO||document.hidden||pend
 // load language, then start; the switcher changes without reloading
 function relabel(){setTheme(TH);setHead(HMIN);render();}
 $("#bLang").onclick=()=>i18nNext(relabel);
+// The config page writes the switch through POST /api/config, so a change is not visible here until the bench
+// list is read again. BENCH_LISTED is cleared when the page regains focus, and render() re-reads the bench
+// state on that tick: renderBench() hides the card, applyTabs() drops the tab. No new timer - the existing
+// poll loop owns the polling, so the hidden-tab pause still holds. The server answer carries `enabled`, so
+// the page follows the switch without a second fetch; bench.disabled is not read as text here, it is the
+// message_key the route answers with and is shown on the config page through t().
+window.addEventListener("focus",()=>{BENCH_LISTED=false;});
 i18nInit().then(()=>{relabel();tick();loadBenchList();});
 </script>
 </body>

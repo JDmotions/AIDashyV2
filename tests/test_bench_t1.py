@@ -261,7 +261,11 @@ class BenchCoreTests(unittest.TestCase):
 
     def test_busy_engine_is_refused_before_any_run(self):
         self.bench.run_once = self._no_run
-        res = self.bench.run_set({"id": "x", "url": "http://127.0.0.1:1"}, "long", lambda s: 2)
+        # The injected value is the test's own claim about the source, so this stub counts itself:
+        # run_set is inside its own request here, and exclude_self must be judged against a
+        # self-counting source (see bench_in_flight).
+        res = self.bench.run_set({"id": "x", "url": "http://127.0.0.1:1", "counts_self": True},
+                                 "long", lambda s, exclude_self=False: 2)
         self.assertEqual(res["message_key"], "bench.engine_busy")
         self.assertEqual(len(res["runs"]), 1)
         self.assertTrue(res["runs"][0]["refused"])
@@ -269,7 +273,8 @@ class BenchCoreTests(unittest.TestCase):
 
     def test_unknown_idle_state_is_refused(self):
         self.bench.run_once = self._no_run
-        res = self.bench.run_set({"id": "x", "url": "http://127.0.0.1:1"}, "long", lambda s: None)
+        res = self.bench.run_set({"id": "x", "url": "http://127.0.0.1:1", "counts_self": True},
+                                 "long", lambda s, exclude_self=False: None)
         self.assertEqual(res["message_key"], "bench.not_idle")
 
     def test_csv_round_trip(self):
@@ -287,13 +292,36 @@ class BenchCoreTests(unittest.TestCase):
         self.assertEqual(got["node_id"], "maya@127.0.0.1:8080")
 
     def test_second_request_while_a_run_is_active_gets_429(self):
-        self.assertTrue(server.BENCH_LOCK.acquire(blocking=False))
+        self.assertIsNone(server.bench_claim("vllm@127.0.0.1:1", "long"))
         try:
-            code, payload = server.bench_run("vllm@127.0.0.1:1", "long")
+            code, payload = server.bench_run("vllm@127.0.0.1:2", "long")
         finally:
-            server.BENCH_LOCK.release()
+            server.BENCH_ACTIVE.clear()
         self.assertEqual(code, 429)
         self.assertEqual(payload["message_key"], "bench.busy")
+        self.assertEqual(payload["active"]["node"], "vllm@127.0.0.1:1")
+
+    def test_runs_on_other_hosts_are_parallel_same_host_is_refused(self):
+        try:
+            self.assertIsNone(server.bench_claim("maya@10.0.0.1:8080", "long"))
+            self.assertIsNone(server.bench_claim("strata@10.0.0.2:8080", "long"))       # other machine
+            blocked = server.bench_claim("strata@10.0.0.1:8091", "long")                  # same machine
+            self.assertEqual(blocked["node"], "maya@10.0.0.1:8080")
+        finally:
+            server.BENCH_ACTIVE.clear()
+
+    def test_claim_is_atomic_under_concurrent_requests(self):
+        # read-check-write as one block: of 20 threads racing for one host's slot exactly one wins
+        wins = []
+        def go(i):
+            if server.bench_claim(f"n{i}@10.0.0.1:{8000 + i}", "long") is None:   # 20 engines, one host
+                wins.append(i)
+        try:
+            ts = [threading.Thread(target=go, args=(i,)) for i in range(20)]
+            [t.start() for t in ts]; [t.join() for t in ts]
+            self.assertEqual(len(wins), 1)
+        finally:
+            server.BENCH_ACTIVE.clear()
 
     def test_query_params_decode_a_node_id(self):
         p = server.query_params("node=maya%40127.0.0.1%3A8080&range=24h&format=csv")
@@ -441,6 +469,202 @@ class BenchRouteTests(unittest.TestCase):
         finally:
             server.scan_ports, server.port_open, server.probe, server.private_host = saved
         self.assertEqual(server.SRV_SEEN[self.node]["url"], self.mock.base)
+
+    # --- clear the stored list (config page button, POST /api/bench/clear) ---
+    def test_clear_deletes_only_the_bench_namespace(self):
+        self._seed_run(self.node)
+        with server.store._db() as c:
+            mine = c.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0]
+            mine_best = c.execute("SELECT COUNT(*) FROM bench_best").fetchone()[0]
+            samples = c.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+            rollups = c.execute("SELECT COUNT(*) FROM rollups").fetchone()[0]
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/bench/clear",
+                                    data=b"{}", headers={"Content-Type": "application/json",
+                                                         "Host": f"127.0.0.1:{self.port}"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            code, d = r.status, json.loads(r.read())
+        self.assertEqual((code, d["message_key"]), (200, "bench.cleared"))
+        # clear without a node deletes the whole namespace, including rows other tests left behind
+        self.assertEqual(d["deleted"]["runs"], mine)
+        self.assertEqual(d["deleted"]["bests"], mine_best)
+        # A benchmark is a separate namespace: clearing it cannot change a health state, so telemetry stays.
+        with server.store._db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM samples").fetchone()[0], samples)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM rollups").fetchone()[0], rollups)
+
+    def test_clear_with_a_node_keeps_the_other_nodes(self):
+        other = "other@127.0.0.1:9"
+        self._seed_run(self.node); self._seed_run(other)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/bench/clear",
+                                    data=json.dumps({"node": other}).encode(),
+                                    headers={"Content-Type": "application/json",
+                                             "Host": f"127.0.0.1:{self.port}"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read())
+        self.assertEqual(d["deleted"]["runs"], 1)
+        self.assertEqual(server.store.bench_rows(other), [])
+        self.assertEqual({r["node_id"] for r in server.store.bench_rows(self.node)}, {self.node})
+
+    # --- the enabled switch: page hidden on the main view, run refused on the route ---
+    def test_disabled_bench_answers_with_the_switch_and_refuses_a_run(self):
+        cfg = dict(tsm.CFG)
+        try:
+            tsm.CFG.update({**cfg, "bench": {"enabled": False}})
+            code, _, body = self.get("/api/bench")
+            d = json.loads(body)
+            self.assertEqual((code, d["enabled"], d["message_key"]), (200, False, "bench.disabled"))
+            # A run is refused instead of measured: a disabled benchmark must not pull inference time.
+            code, _, body = self.get("/api/bench?node=" + urllib.request.quote(self.node, safe=""))
+            d = json.loads(body)
+            self.assertEqual((code, d["message_key"]), (403, "bench.disabled"))
+            self.assertEqual(server.store.bench_rows(self.node), [])
+        finally:
+            tsm.CFG.clear(); tsm.CFG.update(cfg)
+
+    def test_bench_block_is_validated_and_clamped(self):
+        # bench_cfg() reads the config block; unknown keys are ignored, an unparsable value falls back to
+        # the default instead of becoming a wrong switch. No file is written here: apply_config would write
+        # CFG_PATH, and a test must not touch a config file (rule: test values are placeholders only).
+        saved = dict(tsm.CFG)
+        try:
+            tsm.CFG.update({"bench": {"enabled": False, "max_rows": 99999, "unknown_key": 1}})
+            self.assertFalse(server.bench_cfg()["enabled"])
+            self.assertEqual(server.bench_cfg()["max_rows"], server.BENCH_DEFAULTS["max_rows"])
+            tsm.CFG.update({"bench": {"enabled": "not a bool", "timeout_s": "x"}})
+            self.assertTrue(bool(server.bench_cfg()["enabled"]))     # unparsable keeps the default
+            self.assertEqual(server.bench_cfg()["timeout_s"], server.BENCH_DEFAULTS["timeout_s"])
+        finally:
+            tsm.CFG.clear(); tsm.CFG.update(saved)
+
+    def test_clear_route_refuses_without_login_when_auth_is_set(self):
+        # A write route is guarded like every other POST route; a read route would not be.
+        saved = dict(tsm.CFG)
+        try:
+            tsm.CFG.update({**saved, "auth": {"user": "u", "salt": "00", "iterations": 1,
+                                              "hash": "0" * 64, "secret": "00", "session_h": 1,
+                                              "require_for": "always"}})
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/bench/clear", data=b"{}",
+                                         headers={"Content-Type": "application/json",
+                                                  "Host": f"127.0.0.1:{self.port}"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    code, body = r.status, json.loads(r.read())
+            except urllib.error.HTTPError as ex:
+                code, body = ex.code, json.loads(ex.read())
+            self.assertEqual((code, body["message_key"]), (401, "srv.login_required"))
+        finally:
+            tsm.CFG.clear(); tsm.CFG.update(saved)
+
+    def test_idle_check_refuses_on_a_source_that_does_not_count_the_caller(self):
+        # exclude_self is only true for a source that counts its own request. An adapter poll does not, so a
+        # value of 1 there is a competing load, not the caller's run: subtracting would hide it.
+        saved = dict(tsm.CFG)
+        try:
+            tsm.CFG.clear(); tsm.CFG.update(saved)
+            srv = {"id": "x", "url": "http://127.0.0.1:1", "service": "vllm", "adapter": True}
+            engines._STATE.clear()
+            real = engines.POLL.get("vllm")     # restored below: popping it broke every later vLLM test
+            engines.POLL["vllm"] = lambda s, pr: {"online": True, "in_flight": 1}
+            try:
+                # adapter source: nothing subtracted, 1 stays a competing load (refused by run_set)
+                self.assertEqual(server.bench_in_flight(srv, exclude_self=True), 1)
+                # a stub that declares itself self-counting keeps the caller's run as 0 -> idle
+                self.assertEqual(server.bench_in_flight({**srv, "counts_self": True}, exclude_self=True), 0)
+                self.assertEqual(server.bench_in_flight(srv), 1)
+            finally:
+                if real is not None:
+                    engines.POLL["vllm"] = real
+                else:
+                    engines.POLL.pop("vllm", None)
+        finally:
+            tsm.CFG.clear(); tsm.CFG.update(saved)
+
+
+class BenchCompareTests(unittest.TestCase):
+    """Comparison across systems: grouped per (node, profile), medians, failed runs counted not measured."""
+    def setUp(self):
+        with server.store._db() as c:
+            c.execute("DELETE FROM bench_runs WHERE node_id LIKE 'cmp-%'")
+
+    def tearDown(self):
+        self.setUp()
+
+    def _run(self, node, profile, dec, ok=True, ts=None):
+        r = server.bench.new_run(node, profile, ts=ts or int(time.time()) - 5)
+        r.update(ok=ok, ttft_s=0.1, prefill_tok_s=100.0, decode_tok_s=dec if ok else None,
+                 tokens=10, wall_s=1.0, error=None if ok else "x")
+        server.store.record_run(r)
+
+    def test_rows_per_node_and_profile_with_median_not_mean(self):
+        for d in (10.0, 11.0, 100.0):                    # outlier 100: median 11, mean would be 40
+            self._run("cmp-a@1.1.1.1:1", "long", d)
+        self._run("cmp-a@1.1.1.1:1", "long", None, ok=False)
+        self._run("cmp-b@2.2.2.2:1", "long", 20.0)
+        self._run("cmp-b@2.2.2.2:1", "agentic-x4", 5.0)
+        rows = [r for r in server.store.bench_compare(3600) if r["node_id"].startswith("cmp-")]
+        a = next(r for r in rows if r["node_id"].startswith("cmp-a"))
+        self.assertEqual((a["n"], a["n_failed"], a["decode_med"], a["decode_best"]), (3, 1, 11.0, 100.0))
+        profiles = {(r["node_id"][:5], r["profile"]) for r in rows}
+        self.assertIn(("cmp-b", "agentic-x4"), profiles)          # agentic is its own row, never merged
+        self.assertEqual(len(rows), 3)
+
+    def test_compare_route_answers_with_rows(self):
+        self._run("cmp-c@3.3.3.3:1", "long", 30.0)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.H)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/bench/compare?range=24h",
+                                         headers={"Host": f"127.0.0.1:{port}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read())
+        finally:
+            httpd.shutdown(); httpd.server_close()
+        self.assertEqual(d["range"], "24h")
+        self.assertTrue(any(r["node_id"] == "cmp-c@3.3.3.3:1" and r["decode_med"] == 30.0 for r in d["rows"]))
+
+
+class AgenticTests(unittest.TestCase):
+    """Agentic extra: N concurrent requests on one engine, its own series."""
+    def setUp(self):
+        self.b = server.bench
+        self._run_once = self.b.run_once
+
+    def tearDown(self):
+        self.b.run_once = self._run_once
+
+    def test_profile_and_hash_are_a_separate_series(self):
+        b = self.b
+        self.assertEqual(b.agentic_n("agentic-x4"), 4)
+        self.assertIsNone(b.agentic_n("agentic-x3"))             # outside AGENTIC_N
+        self.assertEqual(b.norm_profile("agentic-x8"), "agentic-x8")
+        self.assertNotEqual(b.prompt_hash("agentic-x4"), b.prompt_hash("long"))
+        self.assertNotEqual(b.prompt_hash("agentic-x4"), b.prompt_hash("agentic-x2"))
+
+    def test_a_round_runs_n_requests_concurrently_with_distinct_prompts(self):
+        b, lock, state = self.b, threading.Lock(), {"now": 0, "peak": 0, "prompts": []}
+        def fake(srv, prompt, profile=None, node_id=None, **kw):
+            with lock:
+                state["now"] += 1; state["peak"] = max(state["peak"], state["now"]); state["prompts"].append(prompt)
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            r = b.new_run(node_id, profile); r.update(ok=True, tokens=10, wall_s=0.05); return r
+        b.run_once = fake
+        out = b.run_set({"id": "x@h:1"}, "agentic-x4", lambda s, exclude_self=False: 0)
+        n_prompts = len(b.PROMPT_SETS[b.AGENTIC_BASE])
+        self.assertEqual(state["peak"], 4)
+        self.assertEqual(len(out["runs"]), 4 * n_prompts)
+        self.assertEqual(len(out["rounds"]), n_prompts)
+        self.assertEqual(len(set(state["prompts"])), len(state["prompts"]))   # no shared prefix-cache hit
+        self.assertTrue(all(r["profile"] == "agentic-x4" for r in out["runs"]))
+        self.assertIsNotNone(out["rounds"][0]["aggregate_tok_s"])
+
+    def test_busy_engine_is_refused_before_the_round(self):
+        b = self.b
+        b.run_once = lambda *a, **k: self.fail("must not run on a busy engine")
+        out = b.run_set({"id": "x@h:1"}, "agentic-x2", lambda s, exclude_self=False: 1)
+        self.assertEqual(out["message_key"], "bench.engine_busy")
 
 
 if __name__ == "__main__":
