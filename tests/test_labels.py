@@ -62,35 +62,6 @@ class MachineLabelTests(unittest.TestCase):
         server.hw_labels(nodes, [{"host": "192.0.2.76", "labels": {"gpu": "2× 3090 FE", "cpu": "", "ram": "128 GB DDR4"}}])
         self.assertEqual(nodes[0]["labels"], {"gpu": "2× 3090 FE", "cpu": "i9-9900K", "ram": "128 GB DDR4"})
 
-    def test_same_label_on_two_machines_gets_the_machine_name(self):
-        """Two Ryzen 9 7945HX machines with 96 GB must not be two identical rows in one graph."""
-        cpu = "AMD Ryzen 9 7945HX with Radeon Graphics"
-        nodes = [node("192.0.2.6", ["NVIDIA GeForce RTX 5090"], cpu, 101701447680),
-                 node("192.0.2.60", ["NVIDIA GeForce RTX 5080"], cpu, 102775193600)]
-        server.hw_labels(nodes, [{"host": "192.0.2.6", "name": "pc-6"}, {"host": "192.0.2.60", "name": "pc-60"}])
-        a, b = nodes[0]["labels"], nodes[1]["labels"]
-        self.assertEqual((a["gpu"], b["gpu"]), ("RTX 5090", "RTX 5080"))       # different: left as they are
-        # told apart by the resource that differs (the GPU), not by the machine name
-        self.assertEqual((a["cpu"], b["cpu"]), ("Ryzen 9 7945HX · RTX 5090", "Ryzen 9 7945HX · RTX 5080"))
-        self.assertEqual((a["ram"], b["ram"]), ("96 GB · RTX 5090", "96 GB · RTX 5080"))
-
-    def test_identical_machines_fall_back_to_a_short_machine_name(self):
-        """Seen live: the machine name was the long text the labels replace. Only when no resource differs is the
-        name used, and then shortened."""
-        cpu, gpu, ram = "AMD Ryzen 9 7945HX", ["NVIDIA GeForce RTX 5090"], 101701447680
-        nodes = [node("192.0.2.6", gpu, cpu, ram), node("192.0.2.7", gpu, cpu, ram)]
-        server.hw_labels(nodes, [{"host": "192.0.2.6", "name": "R9 7945HX, RTX 5090 FE, 96GB RAM DDR5"},
-                                 {"host": "192.0.2.7", "name": "spare"}])
-        self.assertEqual(nodes[0]["labels"]["gpu"], "RTX 5090 · R9 7945HX, RTX 5090…")
-        self.assertEqual(nodes[1]["labels"]["gpu"], "RTX 5090 · spare")
-
-    def test_rows_that_stay_identical_get_a_number(self):
-        """Same free-text name and no differing resource: the last guard numbers the rows."""
-        gpu = ["NVIDIA GeForce RTX 5090"]
-        nodes = [node("192.0.2.6", gpu, "Ryzen 9 7945HX", 101701447680), node("192.0.2.7", gpu, "Ryzen 9 7945HX", 101701447680)]
-        server.hw_labels(nodes, [{"host": "192.0.2.6", "name": "rig"}, {"host": "192.0.2.7", "name": "rig"}])
-        self.assertEqual({n["labels"]["gpu"] for n in nodes}, {"RTX 5090 · rig #1", "RTX 5090 · rig #2"})
-
     def test_placeholder_gpu_name_is_no_label_and_w_slash_is_cut(self):
         self.assertIsNone(server.gpu_label([{"name": "GPU"}]))          # the collector's placeholder, not a model
         self.assertEqual(server.cpu_short("AMD Ryzen 7 8845U w/ Radeon 780M Graphics"), "Ryzen 7 8845U")
@@ -101,6 +72,36 @@ class MachineLabelTests(unittest.TestCase):
         server.hw_labels([node("192.0.2.80", ["NVIDIA GeForce RTX 3090"], "i9-9900K", 64 * 2 ** 30)], [])
         server.hw_labels([node("192.0.2.81", ["NVIDIA GeForce RTX 3090"], "i9-9900K", 64 * 2 ** 30)], [])
         self.assertEqual(sorted(server.LABELS_AUTO), ["192.0.2.81"])
+
+    def test_shared_label_stays_one_resource_and_gets_a_short_tag(self):
+        """User decision: a graph shows one resource ("96 GB"), and machines that share it are told apart by a
+        short tag next to it - the model number of a resource that differs ("5090"), not "96 GB · RTX 5090"."""
+        cpu = "AMD Ryzen 9 7945HX with Radeon Graphics"
+        nodes = [node("192.0.2.6", ["NVIDIA GeForce RTX 5090"], cpu, 101701447680),
+                 node("192.0.2.60", ["NVIDIA GeForce RTX 5080"], cpu, 102775193600)]
+        server.hw_labels(nodes, [{"host": "192.0.2.6", "name": "pc-6"}, {"host": "192.0.2.60", "name": "pc-60"}])
+        self.assertEqual(nodes[0]["labels"], {"gpu": "RTX 5090", "cpu": "Ryzen 9 7945HX", "ram": "96 GB"})
+        self.assertEqual(nodes[1]["labels"], {"gpu": "RTX 5080", "cpu": "Ryzen 9 7945HX", "ram": "96 GB"})
+        self.assertEqual(nodes[0]["label_tags"], {"cpu": "5090", "ram": "5090"})
+        self.assertEqual(nodes[1]["label_tags"], {"cpu": "5080", "ram": "5080"})
+
+    def test_distinct_labels_get_no_tag(self):
+        nodes = [node("192.0.2.6", ["NVIDIA GeForce RTX 5090"], "i9-9900K", 64 * 2 ** 30),
+                 node("192.0.2.7", ["NVIDIA GeForce RTX 3090"], "Ryzen 9 7945HX", 128 * 2 ** 30)]
+        server.hw_labels(nodes, [])
+        self.assertEqual([n["label_tags"] for n in nodes], [{}, {}])
+
+    def test_identical_machines_fall_back_to_a_short_name_then_a_number(self):
+        gpu, cpu, ram = ["NVIDIA GeForce RTX 5090"], "AMD Ryzen 9 7945HX", 101701447680
+        nodes = [node("192.0.2.6", gpu, cpu, ram), node("192.0.2.7", gpu, cpu, ram)]
+        server.hw_labels(nodes, [{"host": "192.0.2.6", "name": "R9 7945HX, RTX 5090 FE, 96GB RAM"},
+                                 {"host": "192.0.2.7", "name": "spare"}])
+        self.assertEqual(nodes[0]["label_tags"]["gpu"], "R9 7945HX, R")      # 12 characters, not the long name
+        self.assertEqual(nodes[1]["label_tags"]["gpu"], "spare")
+        same = [node("192.0.2.6", gpu, cpu, ram), node("192.0.2.7", gpu, cpu, ram)]
+        server.hw_labels(same, [{"host": "192.0.2.6", "name": "rig"}, {"host": "192.0.2.7", "name": "rig"}])
+        self.assertEqual({n["label_tags"]["gpu"] for n in same}, {"#1", "#2"})
+        self.assertEqual({n["labels"]["gpu"] for n in same}, {"RTX 5090"})     # the label itself stays clean
 
     def test_two_engines_on_one_machine_share_its_labels(self):
         # the offline engine comes first: the online one must still be the source of the machine's labels

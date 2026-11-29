@@ -47,8 +47,9 @@ Dann im Browser `http://<rechner>:8095/config` öffnen und eintragen:
   **Bezeichnungen** pro Rechner für GPU, CPU und RAM: Jeder Graph wird mit seiner Ressource beschriftet (VRAM und
   GPU-Leistung mit „2× RTX 3090“, CPU mit „i9-9900K“, RAM mit „128 GB“) statt mit dem Rechnernamen, der im Tooltip
   bleibt. Leere Felder werden aus der gemeldeten Hardware abgeleitet (Herstellerwörter weg, gleiche Karten gezählt,
-  RAM auf die verbaute Modulgröße gerundet); das Feld zeigt den abgeleiteten Wert als Platzhalter. Rechner mit
-  gleicher Bezeichnung unterscheidet eine abweichende Ressource („Ryzen 9 7945HX · RTX 5090“).
+  RAM auf die verbaute Modulgröße gerundet); das Feld zeigt den abgeleiteten Wert als Platzhalter. Eine Bezeichnung
+  ist immer nur eine Ressource; teilen sich Rechner eine („96 GB“ zweimal), steht ein kleines graues Kürzel daneben –
+  die Modellnummer einer abweichenden Ressource („5090“), sonst ein kurzer Name oder eine Nummer.
 - **API-Keys** bzw. Key-Dateien der Engines
 - **Engines** (Name, Farbe, UI-Pfad je Diensttyp)
 

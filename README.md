@@ -48,7 +48,8 @@ Then open `http://<machine>:8095/config` in a browser and enter:
   with "2× RTX 3090", CPU with "i9-9900K", RAM with "128 GB") instead of the machine name, which stays in the
   tooltip. Empty fields are derived from the hardware the machine reports (vendor words dropped, identical cards
   counted, RAM rounded to the installed module size); the field shows the derived value as its placeholder.
-  Machines with the same label are told apart by a resource that differs ("Ryzen 9 7945HX · RTX 5090").
+  A label is always one resource; machines that share one ("96 GB" twice) get a short grey tag next to it -
+  the model number of a resource that differs ("5090"), else a short name or a number.
 - **API keys** or key files of the engines
 - **Engines** (display name, colour, UI path per service type)
 - **Other engines (detection)** – which third-party engines to look for (see below)

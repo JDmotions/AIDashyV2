@@ -949,8 +949,10 @@ function totals(nodes){
   // Each graph is labelled with its own resource (labels from the server: auto-derived or set in the config), the
   // machine name stays in the tooltip. Without a label the machine name is shown. Everything through scrub(): a
   // machine without a name is its IP, which "Hide IPs" must mask here too.
-  const label=(d,k)=>{const full=scrub(d.machine||d.host), l=(d.labels||{})[k];
-    return `<span class="tag" style="background:${colorOf(d)}"></span><span title="${esc(l?scrub(l)+" — "+full:full)}">${esc(l?scrub(l):full)}</span>`;};
+  // a shared label (two machines with the same CPU) gets its short tag from the server, small and muted, so the
+  // label itself stays one resource
+  const label=(d,k)=>{const full=scrub(d.machine||d.host), l=(d.labels||{})[k], tg=(d.label_tags||{})[k];
+    return `<span class="tag" style="background:${colorOf(d)}"></span><span title="${esc(l?scrub(l)+" — "+full:full)}">${esc(l?scrub(l):full)}${l&&tg?` <small class="scope" style="font-size:9px">${esc(scrub(tg))}</small>`:""}</span>`;};
   // combined history: aligned from the end
   const comb=(f,mode)=>{const L=H.map(f).filter(a=>a&&a.length);if(!L.length)return[];const n0=Math.min(...L.map(a=>a.length));
     return Array.from({length:n0},(_,i)=>{const v=L.map(a=>+a[a.length-n0+i]||0);return mode==="w"?v.reduce((a,x,j)=>a+x*thr(H[j]),0)/S(thr):v.reduce((a,x)=>a+x,0)});};

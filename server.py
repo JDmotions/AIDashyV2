@@ -872,15 +872,23 @@ def ram_label(total_bytes):
     return f"{size if size else int(gib + 0.5)} GB"
 
 
-def _short(text, n):
-    text = str(text or "")
-    return text if len(text) <= n else text[:n - 1].rstrip(" ,;-") + "…"
+def _model_token(label):
+    """The shortest part of a label that names the model: 'RTX 5090' -> '5090', '2× RTX 3090' -> '2×3090',
+    'Ryzen 9 7945HX' -> '7945HX', '128 GB' -> '128 GB'. None when nothing in it carries a digit."""
+    text = str(label or "")
+    count = re.match(r"^(\d+)×\s*", text)
+    tok = next((t for t in reversed(text.split()) if re.search(r"\d", t) and "×" not in t), None)
+    if tok is None:
+        return None
+    if text.endswith(" GB"):
+        return text                               # a RAM size is already short
+    return (count.group(1) + "×" if count else "") + tok
 
 
 def hw_labels(nodes, machines_cfg):
     """Set node["labels"] = {gpu, cpu, ram} for every node, per machine. A config override wins over the derived
-    label. Two machines with the same label in one kind get their machine name appended (two RTX 3090 rigs must
-    not be two identical rows). A kind without data stays None; the UI shows the machine name then."""
+    label. A label is one resource only; machines that share a label get a short tag in node["label_tags"] (shown
+    small next to it). A kind without data stays None; the UI shows the machine name then."""
     by_host = {}
     for d in nodes:
         h = d.get("host")
@@ -898,40 +906,41 @@ def hw_labels(nodes, machines_cfg):
             o = str((over.get(h) or {}).get(k) or "").strip()[:LABEL_MAX]
             lab[k] = o or auto[k]
         out[h] = lab
-    base = {h: dict(lab) for h, lab in out.items()}      # labels before any suffix: the tie-break reads these
+    # Ties: the label stays one resource ("96 GB"); a short tag tells the machines apart and is shown small next
+    # to it - the model number of a resource that differs ("5090"), else that resource's full label, else a short
+    # machine name, else a number. The tag is a separate field (label_tags), never mixed into the label text.
+    tags = {h: {} for h in out}
     for k in LABEL_KINDS:
         seen = {}
-        for h, lab in base.items():
+        for h, lab in out.items():
             if lab[k]:
                 seen.setdefault(lab[k], []).append(h)
-        for label, hosts in seen.items():
-            if len(hosts) < 2:
-                continue
-            # Tell the machines apart by another resource that differs between them (GPU first: "Ryzen 9 7945HX ·
-            # RTX 5090"). Only when nothing differs the machine name is used, shortened - a long machine name is
-            # exactly the text these labels replace.
-            other = next((o for o in ("gpu", "cpu", "ram") if o != k
-                          and all(base[h][o] for h in hosts) and len({base[h][o] for h in hosts}) == len(hosts)), None)
+        for hosts in (v for v in seen.values() if len(v) > 1):
+            tag = None
+            for o_k in ("gpu", "cpu", "ram"):
+                if o_k == k or not all(out[h][o_k] for h in hosts):
+                    continue
+                short = {h: _model_token(out[h][o_k]) for h in hosts}
+                if all(short.values()) and len(set(short.values())) == len(hosts):
+                    tag = short
+                    break
+                full = {h: out[h][o_k] for h in hosts}
+                if len(set(full.values())) == len(hosts):
+                    tag = full
+                    break
+            if tag is None:
+                nm = {h: str(names.get(h) or by_host[h].get("machine") or "")[:12] for h in hosts}
+                tag = nm if all(nm.values()) and len(set(nm.values())) == len(hosts) else \
+                    {h: f"#{i}" for i, h in enumerate(sorted(hosts), 1)}
             for h in hosts:
-                tag = base[h][other] if other else _short(names.get(h) or by_host[h].get("machine") or h, 20)
-                out[h][k] = f"{label} · {tag}"
-    # last guard: two rows that are still identical (same free-text names, or names cut to the same prefix) get
-    # a running number, so a graph never shows two indistinguishable rows
-    for k in LABEL_KINDS:
-        seen = {}
-        for h in sorted(out):
-            if out[h][k]:
-                seen.setdefault(out[h][k], []).append(h)
-        for label, hosts in seen.items():
-            if len(hosts) > 1:
-                for i, h in enumerate(hosts, 1):
-                    out[h][k] = f"{label} #{i}"
+                tags[h][k] = tag[h]
     with LABELS_LOCK:
         # replaced, not updated: a machine removed from the config disappears from the placeholders
         LABELS_AUTO.clear()
         LABELS_AUTO.update(autos)
     for d in nodes:
         d["labels"] = dict(out.get(d.get("host")) or {k: None for k in LABEL_KINDS})
+        d["label_tags"] = dict(tags.get(d.get("host")) or {})
     return out
 
 
