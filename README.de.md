@@ -25,7 +25,7 @@ ein Background-Sampler, der Verlauf in SQLite schreibt, Health-States mit Gründ
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-benchmark.png" alt="AIdashy – Benchmark-Seite" width="80%">
+  <img src="docs/screenshot-benchmark.png" alt="AIdashy – Benchmark-Seite" width="40%">
 </p>
 
 Aufnahmen von einer laufenden Instanz im LAN (3 Rechner, 4 GPUs). Die Health-Badges zeigen

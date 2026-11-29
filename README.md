@@ -25,7 +25,7 @@ metrics instead of moment values.
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-benchmark.png" alt="AIdashy – benchmark page" width="80%">
+  <img src="docs/screenshot-benchmark.png" alt="AIdashy – benchmark page" width="40%">
 </p>
 
 Screenshots taken from a live instance on the LAN (3 machines, 4 GPUs). The health badges show
