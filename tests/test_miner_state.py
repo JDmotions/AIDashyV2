@@ -110,7 +110,7 @@ class MinerStateTests(unittest.TestCase):
 
 class ShareDeltaTests(unittest.TestCase):
     def setUp(self):
-        import server
+        from tests.test_server_misc import server
         self.server = server
         server.MINER_SHARES.clear()
 
@@ -144,7 +144,7 @@ class MinerRefreshTests(unittest.TestCase):
     CFG_MINER = {"kind": "systemd", "unit": "pearl-miner.service", "process": "pearlminer"}
 
     def setUp(self):
-        import server
+        from tests.test_server_misc import server
         self.server = server
         self.calls = []
         self._cfg = server.CFG.get("miners")
@@ -170,7 +170,7 @@ class MinerRefreshTests(unittest.TestCase):
                ' "gpu_devices": [], "mining_time": 12, "rig_name": "r", "miner_version": "3.8.9"}' 
 
     def test_pause_detected_with_the_configured_process_name(self):
-        import server
+        from tests.test_server_misc import server
         server._miner_run = lambda host, cfg, what: (0, self._api_body())
         state = {"stat": "T"}                          # ps reports the frozen process
 
@@ -192,7 +192,7 @@ class MinerRefreshTests(unittest.TestCase):
         self.assertEqual(st["paused_by"], "process:pearlminer")
 
     def test_no_configured_name_guesses_nothing(self):
-        import server
+        from tests.test_server_misc import server
         server.CFG["miners"][self.HOST] = {**self.CFG_MINER, "process": None}
         server._miner_run = lambda host, cfg, what: (0, self._api_body())
         server.miner_refresh(self.HOST)
@@ -201,7 +201,7 @@ class MinerRefreshTests(unittest.TestCase):
         self.assertFalse(any(c[:1] == ("ps",) for c in self.calls))   # no ps call at all
 
     def test_unit_active_with_silent_api_is_starting_not_running(self):
-        import server
+        from tests.test_server_misc import server
         server._miner_run = lambda host, cfg, what: (0, "")       # the API gives nothing
         server.subprocess.run = lambda cmd, capture_output=False, text=False, timeout=None: \
             type("R", (), {"stdout": "active" if cmd[:2] == ["systemctl", "is-active"] else "",
@@ -214,7 +214,7 @@ class MinerRefreshTests(unittest.TestCase):
         self.assertEqual(st.get("shares_delta"), None)
 
     def test_process_listing_without_the_process_is_off_not_unknown(self):
-        import server
+        from tests.test_server_misc import server
         server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
         server._miner_run = lambda host, cfg, what: (7, "INFO: No tasks are running which match the criteria.\r\n")
         server.miner_refresh(self.HOST)
@@ -225,7 +225,8 @@ class MinerRefreshTests(unittest.TestCase):
     def test_ssh_failure_is_unknown_not_off(self):
         """Crosscheck (Maya) bug: ssh's own error text is a non-empty answer without the process name, and was
         read as "off" - a network blip raised a stuck alarm. rc 255 means ssh failed: state unknown (stale)."""
-        import server, health
+        from tests.test_server_misc import server
+        import health
         server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
         server._miner_run = lambda host, cfg, what: (255, "ssh: connect to host 192.0.2.99 port 22: Connection refused\r\n")
         server.miner_refresh(self.HOST)
@@ -237,7 +238,7 @@ class MinerRefreshTests(unittest.TestCase):
     def test_detected_is_sticky_and_unreachable_stays_hidden(self):
         """The miner UI is only shown for detected miners. One good answer detects it; a later ssh blip keeps it
         detected (no flicker); a miner that never answered usably stays undetected (UI hidden)."""
-        import server
+        from tests.test_server_misc import server
         server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
         server._miner_run = lambda host, cfg, what: (255, "ssh: connect to host: Connection timed out")
         server.miner_refresh(self.HOST)
@@ -252,7 +253,7 @@ class MinerRefreshTests(unittest.TestCase):
     def test_unit_active_with_answering_api_is_not_starting(self):
         """An answering API on an active unit is a normal running miner. Setting starting here kept health
         from ever giving a verdict on this host (found live on the systemd miner after f68f5e6)."""
-        import server
+        from tests.test_server_misc import server
         server._miner_run = lambda host, cfg, what: (0, self._api_body())
         server.subprocess.run = lambda cmd, capture_output=False, text=False, timeout=None: \
             type("R", (), {"stdout": "active" if cmd[:2] == ["systemctl", "is-active"] else "S",

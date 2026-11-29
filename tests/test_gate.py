@@ -142,6 +142,23 @@ class GateTests(unittest.TestCase):
                 if os.path.exists(f):
                     os.unlink(f)
 
+    def test_gate_switched_off_releases_a_held_miner(self):
+        """Opus final pass: a miner held paused must be resumed when the gate is switched off or the miner leaves
+        the config - otherwise nothing ever resumes it."""
+        self.run_seq(LOCAL, [(0, False), (2, True)])
+        self.assertEqual(gate.release(LOCAL, True, T0 + 3), [])               # gate on: evaluate looks after it
+        self.assertEqual(gate.release(LOCAL, False, T0 + 4), [(HOST, True, None)])
+        self.assertEqual(self.sent[-1], ("resume", "signal"))
+        self.assertNotIn(HOST, gate.STATE)
+
+    def test_removed_miner_is_released_with_the_stored_config(self):
+        self.run_seq(LOCAL, [(0, False), (2, True)])
+        self.ok = False
+        self.assertEqual(gate.release({}, True, T0 + 4), [(HOST, False, "rc=2")])
+        self.assertEqual(gate.release({}, True, T0 + 5), [])                  # retry waits RETRY_S
+        self.ok = True
+        self.assertEqual(gate.release({}, True, T0 + 5 + gate.RETRY_S), [(HOST, True, None)])
+
     def test_validate_reports_a_bad_flag_and_clamps(self):
         cfg, errs = gate.validate({"enabled": True, "resume_after_s": 99999, "pause_flag": "relative"})
         self.assertIn("srv.gate_flag_invalid", errs)

@@ -242,9 +242,9 @@ try:
 except Exception:
     globals()["wallet"] = None
 
-# gate.py: the miner gate back into the project (it was external and failed once to resume). Signals need
-# sudo -n or a polkit rule; when that is missing the gate reports "not executed" with rc instead of claiming
-# a pause. Missing or broken gate.py cannot break the request path.
+# gate.py: the miner gate inside the project. Local miners get SIGSTOP/SIGCONT without sudo (the miner runs as
+# the dashboard user); ssh miners run their configured commands. A failed action is reported with its cause
+# instead of claiming a pause. Missing or broken gate.py cannot break the request path.
 try:
     _gspec = _ilu.spec_from_file_location("gate", ROOT / "gate.py")
     globals()["gate"] = _ilu.module_from_spec(_gspec)
@@ -932,6 +932,10 @@ def sampler_loop():
             d = collect_all(sampler=True)
             SAMPLER["rounds"] += 1
             SAMPLER["rows"] += store_wave(d, now=t0)
+            if gate is not None:
+                # held miners are released when the gate is off or the miner left the config (never stuck paused)
+                for h, ok, note in gate.release(CFG.get("miners"), gate_cfg(CFG)["enabled"]):
+                    log_error(f"gate release {h}: {'ok' if ok else note}")
             if gate is not None and gate_cfg(CFG)["enabled"]:
                 # one decision per host per round, in the single sampler thread. A failed action keeps its
                 # cause in the state and clears the idle run, so it does not retry on every poll.
@@ -945,6 +949,9 @@ def sampler_loop():
                 for h, busy in hosts.items():
                     with MINER_LOCK:
                         running = (MINER.get(h) or {}).get("running")
+                        hand = (MINER.get(h) or {}).get("pending")
+                    if hand:
+                        continue                   # a hand start/stop is running: one actor per miner
                     try:
                         act, info = gate.evaluate({"host": h, "busy": busy, "miner_running": running},
                                                   CFG.get("miners"), gate_cfg(CFG))

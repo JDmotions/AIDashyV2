@@ -133,7 +133,9 @@ def _act(host, mcfg, pause):
     if not NAME_RE.match(name):
         return False, "gate.no_name"
     try:
-        r = subprocess.run(["pkill", "-STOP" if pause else "-CONT", "-x", name], capture_output=True, text=True,
+        # pkill -x compares with the kernel process name (comm), which is cut to 15 characters: a longer configured
+        # name would never match. The cut name is still an exact match, not a pattern.
+        r = subprocess.run(["pkill", "-STOP" if pause else "-CONT", "-x", name[:15]], capture_output=True, text=True,
                            timeout=15)
     except Exception as ex:
         return False, type(ex).__name__[:60]
@@ -188,7 +190,8 @@ def evaluate(node, miners_cfg, gate_cfg, now=None):
             if not ok:                             # state stays "running": a failed attempt is not the state
                 st.update(last_error=note, retry_at=now + RETRY_S)
                 return "failed", {"key": "gate.pause_failed", "params": {"host": host, "note": note}}
-            st.update(state="paused", since=now, by_gate=True, acted_at=now, last_error=None, retry_at=0)
+            st.update(state="paused", since=now, by_gate=True, acted_at=now, last_error=None, retry_at=0,
+                      mcfg=dict(mcfg))             # kept so a release still works after the miner left the config
             _save_held()
             return "pause", {"key": "gate.paused_by_gate", "params": {"host": host}}
 
@@ -235,9 +238,40 @@ def paused_by_gate(host):
         return e.get("state") == "paused" and bool(e.get("by_gate"))
 
 
+def release(miners_cfg, enabled, now=None):
+    """Resume every miner the gate holds paused when the gate cannot look after it any more: the gate was switched
+    off, or the miner was disabled or removed from the config. Without this a paused miner would stay frozen or
+    stopped for good, because evaluate() no longer acts for it. Runs every sampler round, gate on or off.
+    A failed release keeps the host held and is retried after RETRY_S. Returns [(host, ok, note)]."""
+    now = now or time.time()
+    out = []
+    with LOCK:
+        todo = [(h, dict(e)) for h, e in STATE.items() if e.get("state") == "paused" and e.get("by_gate")]
+    for h, e in todo:
+        cur = (miners_cfg or {}).get(h)
+        if enabled and cur and cur.get("enabled") is not False:
+            continue                               # still looked after by evaluate()
+        if now < e.get("retry_at", 0):
+            continue
+        mcfg = cur or e.get("mcfg")
+        if not mcfg:
+            continue
+        ok, note = _act(h, mcfg, pause=False)
+        with LOCK:
+            if ok:
+                STATE.pop(h, None)
+                _save_held()
+            elif h in STATE:
+                STATE[h].update(last_error=note, retry_at=now + RETRY_S)
+        out.append((h, ok, note))
+    return out
+
+
 def forget(host):
-    """An operator switched the miner by hand (dashboard start/stop): that decision wins. The gate drops what it
-    held for this host and starts again from a baseline, so it neither resumes nor re-pauses against it."""
+    """An operator switched the miner by hand (dashboard start/stop): the gate drops what it held for this host and
+    starts again from a baseline, so it does not resume a miner the operator stopped. A miner the operator started
+    is still paused by the next request - that is the gate's job while it is switched on.
+    Limit: a stop done on the rig itself (outside the dashboard) is not seen; the idle window may start it again."""
     with LOCK:
         STATE.pop(host, None)
         _save_held()

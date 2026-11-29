@@ -202,6 +202,9 @@ def _merge(prev, new):
         merged["pool_at"] = new["at"]
     else:
         merged["pool_at"] = prev.get("pool_at")
+        for k in ("paid", "symbol"):
+            if merged.get(k) is None:
+                merged[k] = prev.get(k)
     if new.get("chain") is None and prev.get("chain") is not None:
         merged["chain"], merged["chain_tx"] = prev.get("chain"), prev.get("chain_tx")
         merged["chain_at"] = prev.get("chain_at", prev.get("at"))
