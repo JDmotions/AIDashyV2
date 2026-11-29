@@ -12,9 +12,27 @@ sampler that writes history to SQLite, health states with reasons, transition al
 metrics instead of moment values.
 
 <p align="center">
-  <img src="docs/screenshot-desktop.png" alt="AIdashy – desktop view" width="78%">
-  <img src="docs/screenshot-mobile.png" alt="AIdashy – mobile view" width="20%">
+  <img src="docs/screenshot-desktop.png" alt="AIdashy – desktop view" width="80%">
 </p>
+
+<p align="center">
+  <img src="docs/screenshot-mobile.png" alt="AIdashy – mobile view" width="26%">
+  <img src="docs/screenshot-config-mobile.png" alt="AIdashy – configuration on mobile" width="26%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-config.png" alt="AIdashy – configuration page" width="80%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-benchmark.png" alt="AIdashy – benchmark page" width="80%">
+</p>
+
+Screenshots taken from a live instance on the LAN (3 machines, 4 GPUs). The health badges show
+`ok`/`stuck` with the reason; `no value (the engine does not report it)` is what the dashboard shows
+when an engine reports nothing for a field — it never fills a gap with a guess. The benchmark page is
+empty here because no run has been executed yet: benchmarks are stored separately from live telemetry
+and only appear after a run against an idle engine.
 
 ## Setting up a new system
 

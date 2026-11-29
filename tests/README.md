@@ -4,7 +4,7 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (110 tests)
+python3 -m unittest discover tests -v                      # whole suite (137 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
@@ -15,6 +15,7 @@ python3 -m unittest tests.test_engines -v                  # adapter suite only 
 | `test_server_misc.py` | 13 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
 | `test_health_alerts.py` | 24 | health.py rules (offline/degraded/stuck, window cut), alerts.py transitions/delivery, import_config alert keys |
+| `test_bench_t1.py` | 27 | T1: p95 over 30 samples vs. hand-computed nearest rank, burst storage (UNIQUE incl. idx) and migration of an old DB, configurable p95_min_n, clamp, throttle codes; store seam points_between/p95_between, close/stats defined once; B1/B2: idle refusal, 429 on a parallel run, CSV round trip, export without node (400 + i18n), URL-decoded node ids on /api/bench*, /api/history, fresh idle poll instead of the cached snapshot, engine lost from discovery still refused |
 
 Requirements: Python ≥ 3.12, no external packages (stdlib + `engines.py` from the project root;
 `tests/engines.py` registers one shared module instance, so start from the root).
@@ -22,8 +23,9 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **110 tests, OK, 1 expectedFailure** (`test_prom.py`, the one deliberately open
-bug below). An ERROR, a plain FAIL or an Unexpected Success (marker outdated) must be reported.
+Expected result: **137 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
+Unexpected Success (marker outdated) must be reported. The three T1 adapter bugs that were pinned here as
+expectedFailure are fixed now — the markers were removed when the patch was applied, so they must stay green.
 
 ## Decisions on the former nine expectedFailures
 
@@ -44,6 +46,15 @@ bug below). An ERROR, a plain FAIL or an Unexpected Success (marker outdated) mu
 | Location | Test | Bug in one sentence |
 |----------|------|---------------------|
 | `engines.py:197` (`_finish`) | `test_prom.py` `test_finish_busy_without_rate_has_no_phase` | A busy node without any rate gets `phase='prefill'`, so an adapter that never measures decode (Triton) always shows "prefill" while busy; not fixed because for vLLM/llama.cpp "busy, no decode rate yet" is the real prefill window, and a correct fix needs a per-adapter "can measure decode" flag. |
+
+Fixed by the patch that was prepared in finalpass2 (`/tmp/opencode/finalpass2/engines-t1-open.patch`) and applied
+afterwards — the three markers were removed because the tests pass:
+
+| Location | Test | What the fix does |
+|----------|------|-------------------|
+| `ttft_samples` | `test_requests_in_the_first_bucket_become_samples` | The first finite bucket was skipped (`lo is None -> continue`) and cumulative `le` counts were not differenced per bucket, so 3 requests under 0.1 s became 3 samples of 0.3 s (p95 too high). |
+| `poll_triton` -> `fill_t1` | `test_triton_first_response_histogram_is_stored_in_seconds` | `nv_inference_first_response_histogram_ms` is milliseconds but was stored under the seconds key `ttft`; Triton's p95 was 1000x too high. Now scaled by 0.001. |
+| `TTFT_KEY` | `test_ttft_key_is_defined_once` | The key literal was defined in engines.py and store.py; now one definition, reached through the seam. |
 
 ## History
 

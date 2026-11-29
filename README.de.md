@@ -12,9 +12,27 @@ ein Background-Sampler, der Verlauf in SQLite schreibt, Health-States mit Gründ
 Übergang und Perzentil-Metriken statt Momentwerten.
 
 <p align="center">
-  <img src="docs/screenshot-desktop.png" alt="AIdashy – Desktop-Ansicht" width="78%">
-  <img src="docs/screenshot-mobile.png" alt="AIdashy – Handy-Ansicht" width="20%">
+  <img src="docs/screenshot-desktop.png" alt="AIdashy – Desktop-Ansicht" width="80%">
 </p>
+
+<p align="center">
+  <img src="docs/screenshot-mobile.png" alt="AIdashy – Handy-Ansicht" width="26%">
+  <img src="docs/screenshot-config-mobile.png" alt="AIdashy – Konfiguration auf dem Handy" width="26%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-config.png" alt="AIdashy – Konfigurationsseite" width="80%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-benchmark.png" alt="AIdashy – Benchmark-Seite" width="80%">
+</p>
+
+Aufnahmen von einer laufenden Instanz im LAN (3 Rechner, 4 GPUs). Die Health-Badges zeigen
+`ok`/`stuck` mit Grund; `no value (the engine does not report it)` ist das, was das Dashboard zeigt, wenn
+eine Engine für ein Feld nichts meldet — es füllt eine Lücke nie mit einer Schätzung. Die Benchmark-Seite
+ist hier leer, weil noch kein Lauf ausgeführt wurde: Benchmark-Werte werden getrennt von der Live-Telemetrie
+gespeichert und erscheinen erst nach einem Lauf gegen eine idle Engine.
 
 ## Neues System einrichten
 

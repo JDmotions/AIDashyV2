@@ -8,8 +8,18 @@ while the narrow table writes one row per reported metric and both the rollups a
 aggregate with a single GROUP BY.
 
 Tables:
-  samples (ts, node_id, key, value)                                one row per poll and metric
+  samples (ts, node_id, key, value, idx)                           one row per poll, metric and list index
   rollups (level, bucket, node_id, key, n, avg, vmin, vmax, p95)  minute / hour / day, built on write
+  bench_runs (B1, see bench.py)                                    one row per benchmark run
+  bench_best (B1)                                                  best per node+profile, never pruned
+
+B1 (bench): benchmark runs are not telemetry samples. They get their own tables and are never written
+into samples or the rollups, so a benchmark run cannot move a rollup, a health state or an alert. The
+best values are kept in their own table that the retention prune never touches - that is what makes them
+comparable over months, while the raw runs age out under the same retention as the rollups. Every run
+carries its conditions (prompt_hash, max_tokens, temperature): a comparison between runs that differ in
+one of them is refused (bench.not_comparable) instead of being mixed into the best, so the best column
+always describes one comparable series.
 
 p95, in one sentence: n/avg/vmin/vmax cannot carry a percentile (a percentile needs the values, not a
 running aggregate), so the rollup gets one nullable p95 column that is added with ALTER TABLE after
@@ -103,9 +113,13 @@ CREATE TABLE IF NOT EXISTS samples (
     node_id TEXT NOT NULL,
     key TEXT NOT NULL,
     value REAL NOT NULL,
-    -- UNIQUE makes the "INSERT OR IGNORE" dedup in record() real: without it rowcount is always 1
-    -- and a second write with the same ts would double the rollup counters (n+2, skewed mean).
-    UNIQUE (ts, node_id, key)
+    -- idx is the position inside a list-valued key (T1's ttft carries every request of one poll); a
+    -- scalar key is always idx 0. UNIQUE makes the "INSERT OR IGNORE" dedup in record() real: without
+    -- it rowcount is always 1 and a second write with the same ts would double the rollup counters.
+    -- idx is part of the key so a burst of requests inside one second keeps every sample, while a
+    -- re-poll of the same second (same ts, same list) is still ignored.
+    idx INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (ts, node_id, key, idx)
 );
 CREATE INDEX IF NOT EXISTS ix_samples_node_ts ON samples (node_id, ts);
 
@@ -123,17 +137,68 @@ CREATE TABLE IF NOT EXISTS rollups (
 ) WITHOUT ROWID;
 """
 
+# B1: the benchmark tables. Not telemetry, so nothing here is written by record() and nothing here is
+# read by health.py. bench_best is deliberately outside the retention prune (see _prune): a best value
+# that survived the pruning of its own runs is still the value the series is compared against.
+# The three condition columns of bench_best are an addition to the documented column list: without them
+# the store could not tell whether a stored best belongs to the same series as the run it is compared
+# with, and "refuse instead of mixing" (bench.not_comparable) would not be enforceable.
+BENCH_COLUMNS = {
+    "bench_runs": ["id", "ts", "node_id", "profile", "prompt_hash", "max_tokens", "temperature",
+                   "ttft_s", "prefill_tok_s", "decode_tok_s", "tokens", "wall_s", "ok", "error"],
+    "bench_best": ["node_id", "profile", "best_prefill_tok_s", "best_decode_tok_s", "runs", "last_ts",
+                   "prompt_hash", "max_tokens", "temperature"],
+}
+
+BENCH_SCHEMA = """
+CREATE TABLE IF NOT EXISTS bench_runs (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    max_tokens INTEGER NOT NULL,
+    temperature REAL NOT NULL,
+    ttft_s REAL,
+    prefill_tok_s REAL,
+    decode_tok_s REAL,
+    tokens INTEGER,
+    wall_s REAL,
+    ok INTEGER NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_bench_node_ts ON bench_runs (node_id, ts);
+
+CREATE TABLE IF NOT EXISTS bench_best (
+    node_id TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    best_prefill_tok_s REAL,
+    best_decode_tok_s REAL,
+    runs INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    prompt_hash TEXT,
+    max_tokens INTEGER,
+    temperature REAL,
+    PRIMARY KEY (node_id, profile)
+) WITHOUT ROWID;
+"""
+
 
 def init(path=None, **opts):
     """Point the store at a DB file and/or set the retention options (called by server.py at start).
     Reopening is only needed when the path changes; the module stays usable without init.
     The path also goes into CD_HISTORY_DB, so an instance of this module created later (health.py loads
     store.py by path) resolves to the same file instead of opening its own."""
-    global DB_PATH, _conn, _lock_fh, _writes, _opts
+    global DB_PATH, _conn, _lock_fh, _writes, _opts, P95_MIN_N
     with STORE_LOCK:
         for k in ("max_points", "raw_retention_s", "retention_s", "check_writes", "p95_min_n"):
             if k in opts and opts[k] is not None:
                 _opts[k] = int(opts[k])
+        # The configured minimum is also the module value engines.p95_min_n() reads (it looks up
+        # store.P95_MIN_N), so config.json history.p95_min_n reaches every p95 path, not only the
+        # calls that pass no min_n. Never below 1: a percentile of zero samples is not a number.
+        _opts["p95_min_n"] = max(1, int(_opts["p95_min_n"]))
+        P95_MIN_N = _opts["p95_min_n"]
         if path and str(path) != str(DB_PATH):
             DB_PATH = Path(path)
             os.environ["CD_HISTORY_DB"] = str(DB_PATH)
@@ -220,13 +285,50 @@ def connect():
     return _conn
 
 
+# Migration of a samples table created before idx existed. A UNIQUE constraint cannot be changed with
+# ALTER TABLE, so the table is rebuilt once inside one transaction (executescript commits before it
+# starts, BEGIN/COMMIT make the copy atomic). Existing rows keep their id and get idx 0, which is what
+# they were: one row per (ts, node_id, key).
+SAMPLES_IDX_MIGRATION = """
+BEGIN;
+ALTER TABLE samples RENAME TO samples_pre_idx;
+DROP INDEX IF EXISTS ix_samples_node_ts;
+CREATE TABLE samples (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value REAL NOT NULL,
+    idx INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (ts, node_id, key, idx)
+);
+INSERT INTO samples (id, ts, node_id, key, value, idx)
+    SELECT id, ts, node_id, key, value, 0 FROM samples_pre_idx;
+DROP TABLE samples_pre_idx;
+CREATE INDEX IF NOT EXISTS ix_samples_node_ts ON samples (node_id, ts);
+COMMIT;
+"""
+
+
 def _ensure_schema(c):
     """Create what is missing, then add the percentile column to a table that is already there.
     PRAGMA table_info is the check, because CREATE TABLE IF NOT EXISTS cannot change an existing
-    table; the column is nullable, so old rows read as NULL and the old file stays usable."""
+    table; the column is nullable, so old rows read as NULL and the old file stays usable.
+    The same rule is applied to the B1 bench tables: an existing DB that was created before bench.py
+    gets its tables and any missing column through ALTER TABLE, never through a rebuild."""
     c.executescript(SCHEMA)
+    # The check is the actual structure of the table, not the CREATE statement: an old file still has
+    # UNIQUE (ts, node_id, key) and would keep collapsing a burst to one sample per second.
+    if "idx" not in {r[1] for r in c.execute("PRAGMA table_info(samples)")}:
+        c.executescript(SAMPLES_IDX_MIGRATION)
     if "p95" not in {r[1] for r in c.execute("PRAGMA table_info(rollups)")}:
         c.execute("ALTER TABLE rollups ADD COLUMN p95 REAL")
+    c.executescript(BENCH_SCHEMA)
+    for table, cols in BENCH_COLUMNS.items():
+        have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}   # table name from the module, never user input
+        for col in cols:
+            if col not in have:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     c.commit()
 
 
@@ -271,10 +373,11 @@ def _quantile(vals, q):
     return vals[min(n - 1, int(math.ceil(q * n)) - 1)]
 
 
-def percentile(values, q=P95_Q, min_n=P95_MIN_N):
+def percentile(values, q=P95_Q, min_n=None):
     """Public form of the same nearest-rank percentile with the min_n rule: None below min_n samples,
     so the UI can say "not enough data". This is the only percentile definition in the project:
-    engines.percentile() is a thin seam to it, so both sides of the store agree by construction."""
+    engines.percentile() is a thin seam to it, so both sides of the store agree by construction.
+    min_n None means the configured minimum (init(p95_min_n=...)), not the module default."""
     v = sorted(x for x in values if isinstance(x, (int, float)) and not isinstance(x, bool))
     n_min = int(min_n or _opts.get("p95_min_n") or P95_MIN_N)
     if len(v) < n_min:
@@ -366,13 +469,13 @@ def record(node_id, sample, now=None):
     with _db() as c:
         written = 0
         # One raw row per reported value; the same rule for a single metric value and for each value of
-        # a percentile key. UNIQUE (ts, node_id, key) keeps only the first value of a key inside one
-        # second, so a burst of requests in the same second stores one sample - that is what the
-        # percentile of the window is built from, and a re-poll never double counts.
+        # a percentile key. A list value gets idx 0..n-1, a scalar idx 0, and UNIQUE (ts, node_id, key,
+        # idx) keeps every request of a burst inside one second - the percentile is built from all of
+        # them, the same as the in-memory fallback - while a re-poll of the same second never double counts.
         for key, vs in list(vals.items()) + list(lists.items()):
-            for v in (vs if isinstance(vs, list) else [vs]):
-                if not c.execute("INSERT OR IGNORE INTO samples (ts, node_id, key, value) VALUES (?,?,?,?)",
-                                 (ts, node_id, key, v)).rowcount:
+            for idx, v in enumerate(vs if isinstance(vs, list) else [vs]):
+                if not c.execute("INSERT OR IGNORE INTO samples (ts, node_id, key, value, idx) VALUES (?,?,?,?,?)",
+                                 (ts, node_id, key, v, idx)).rowcount:
                     continue
                 written += 1
                 for level in LEVELS:
@@ -385,11 +488,15 @@ def record(node_id, sample, now=None):
 
 
 def _prune(c, now=None):
-    """Delete under the already held lock: raw rows older than raw_retention_s, rollups older than retention_s."""
+    """Delete under the already held lock: raw rows older than raw_retention_s, rollups older than
+    retention_s. The bench tables are a separate namespace: the raw runs age out under the same retention
+    as the rollups, but bench_best is never deleted here - a best value is the reference a series is
+    compared against months later, when the runs that produced it are long gone."""
     now = int(now or time.time())
     raw = c.execute("DELETE FROM samples WHERE ts < ?", (now - _opts["raw_retention_s"],)).rowcount
     roll = c.execute("DELETE FROM rollups WHERE bucket < ?", (now - _opts["retention_s"],)).rowcount
-    return {"raw": raw, "rollups": roll}
+    bench = c.execute("DELETE FROM bench_runs WHERE ts < ?", (now - _opts["retention_s"],)).rowcount
+    return {"raw": raw, "rollups": roll, "bench": bench}
 
 
 def prune(c=None, now=None):
@@ -426,42 +533,53 @@ def _level_for(window_s, max_points):
     return LEVELS[-1]
 
 
-def points(node_id, window_s, max_points=None, now=None):
-    """(level, points) for one node over window_s. The finest level that stays inside max_points:
-    raw for a window of RAW_WINDOW_S or less (health needs the per-poll samples there, otherwise a
-    single bucket would never reach its anti-flapping minimum), else minute, else hour, else day.
-    A point is {ts, n, <key>: value}; n = samples in the bucket, value = avg over them.
-    The upper bound is `now`: the sampler writes with the round-start clock while prune uses
-    time.time(), so a bucket can be ahead of the query clock - without the bound those future
-    buckets show up in the response."""
+def points_between(node_id, start, end, max_points=None):
+    """(level, points) for one node inside the half-open window [start, end). The level is chosen from
+    the window length exactly like points(): raw for RAW_WINDOW_S or less, else the finest rollup level
+    that stays inside max_points. A rollup bucket belongs to the window when its start lies inside it,
+    a raw row when its ts does - so two adjacent windows that share a boundary never read the same
+    bucket or row twice (insights.py compares two windows of the same size).
+    The upper bound is also clamped to the wall clock (+1 s, the bound is open): the sampler writes with
+    the round-start clock, so a bucket can be ahead of the query clock and must not show up.
+    A point is {ts, n, <key>: value}; on the raw level n is the number of key rows of that second, on a
+    rollup level the sample count of the bucket."""
     max_points = int(max_points or _opts["max_points"])
-    now = min(int(now or time.time()), int(time.time()))
-    window_s = int(window_s)
-    start = now - window_s
-    level = _level_for(window_s, max_points)
+    start = int(start)
+    end = min(int(end), int(time.time()) + 1)
+    level = _level_for(max(0, end - start), max_points)
+    cap = max_points * max(len(SAMPLE_KEYS), len(P95_KEYS) + 1)
     with _db() as c:
         if level == "raw":
-            rows = c.execute("SELECT ts, key, value FROM samples WHERE node_id=? AND ts>=? AND ts<=? "
-                             "ORDER BY ts, key LIMIT ?",
-                             (node_id, start, now, max_points * max(len(SAMPLE_KEYS), len(P95_KEYS) + 1))).fetchall()
-            pts, seen = [], {}
+            rows = c.execute("SELECT ts, key, value FROM samples WHERE node_id=? AND ts>=? AND ts<? AND idx=0 "
+                             "ORDER BY ts, key LIMIT ?", (node_id, start, end, cap)).fetchall()
+            seen = {}
             for ts, key, val in rows:
                 p = seen.setdefault(ts, {"ts": ts, "n": 0})
                 p[key] = val
-                seen[ts]["n"] += 1
+                p["n"] += 1
             pts = [seen[t] for t in sorted(seen)]
             if len(pts) > max_points:
                 pts = pts[-max_points:]
         else:
             rows = c.execute("SELECT bucket, key, n, avg FROM rollups WHERE level=? AND node_id=? AND bucket>=? "
-                             "AND bucket<=? ORDER BY bucket, key LIMIT ?",
-                             (level, node_id, start, now, max_points * max(len(SAMPLE_KEYS), len(P95_KEYS) + 1))).fetchall()
+                             "AND bucket<? ORDER BY bucket, key LIMIT ?",
+                             (level, node_id, start, end, cap)).fetchall()
             seen = {}
             for bucket, key, n, val in rows:
                 p = seen.setdefault(bucket, {"ts": bucket, "n": n})
                 p[key] = val
             pts = [seen[b] for b in sorted(seen)][:max_points]
     return level, pts
+
+
+def points(node_id, window_s, max_points=None, now=None):
+    """(level, points) for one node over window_s, i.e. the closed window [now - window_s, now] -
+    points_between(now - window_s, now + 1). The finest level that stays inside max_points: raw for a
+    window of RAW_WINDOW_S or less (health needs the per-poll samples there, otherwise a single bucket
+    would never reach its anti-flapping minimum), else minute, else hour, else day.
+    `now` is clamped to the wall clock, see points_between()."""
+    now = min(int(now or time.time()), int(time.time()))
+    return points_between(node_id, now - int(window_s), now + 1, max_points)
 
 
 def rollup(node_id, window_s, max_points=None, now=None):
@@ -471,30 +589,177 @@ def rollup(node_id, window_s, max_points=None, now=None):
     return points(node_id, window_s, max_points, now)[1]
 
 
-def p95(node_id, key, window_s, min_samples=None, now=None):
-    """(p95, n) for one key over the window - what T1 needs. Exact while the samples of the window are
-    still inside raw retention; for an older window the stored per-bucket percentiles are combined
-    weighted by their counts, which is the best the store can do after the raw rows were pruned.
-    None below min_samples (default P95_MIN_N), so the UI can say "not enough data" instead of
-    showing a single-sample number. stdlib only: a sorted pick, no numpy."""
+def p95_between(node_id, key, start, end, min_samples=None):
+    """(p95, n, exact) for one key inside the half-open window [start, end) - the same window rule as
+    points_between(), so a caller that counts with one and computes the percentile with the other sees
+    the same rows. n always counts samples of THIS key (rows, every idx), never key rows of other metrics.
+    Exact while the samples are still inside raw retention; for an older window the stored per-bucket
+    percentiles are combined weighted by their counts (exact False), the best the store can do after
+    the raw rows were pruned. None below min_samples (default: the configured p95_min_n)."""
     n_min = int(min_samples or _opts.get("p95_min_n") or P95_MIN_N)
-    window_s = int(window_s)
-    now = min(int(now or time.time()), int(time.time()))
-    start = now - window_s
+    start = int(start)
+    end = min(int(end), int(time.time()) + 1)
     with _db() as c:
         vals = sorted(r[0] for r in c.execute(
-            "SELECT value FROM samples WHERE node_id=? AND key=? AND ts>=? AND ts<=?",
-            (node_id, key, start, now)))
+            "SELECT value FROM samples WHERE node_id=? AND key=? AND ts>=? AND ts<?",
+            (node_id, key, start, end)))
         if len(vals) >= n_min:
-            return _quantile(vals, P95_Q), len(vals)
-        level = _level_for(window_s, _opts["max_points"])
-        rows = c.execute("SELECT p95, n FROM rollups WHERE level=? AND node_id=? AND key=? AND bucket>=? AND bucket<=?",
-                         (level, node_id, key, start, now)).fetchall()
-        n = sum(r[1] for r in rows)
-        if n < n_min:
-            return None, n
-        tot = sum((r[0] * r[1] for r in rows if r[0] is not None), 0.0)
-        return (tot / n if tot else None), n
+            return _quantile(vals, P95_Q), len(vals), True
+        level = _level_for(max(0, end - start), _opts["max_points"])
+        if level == "raw":
+            return None, len(vals), True
+        rows = c.execute("SELECT p95, n FROM rollups WHERE level=? AND node_id=? AND key=? AND bucket>=? AND bucket<?",
+                         (level, node_id, key, start, end)).fetchall()
+    n = sum(r[1] for r in rows)
+    if n < n_min:
+        return None, max(n, len(vals)), False
+    w = [(r[0], r[1]) for r in rows if r[0] is not None]
+    wn = sum(k for _, k in w)
+    return (sum(v * k for v, k in w) / wn if wn else None), n, False
+
+
+def p95(node_id, key, window_s, min_samples=None, now=None):
+    """(p95, n) for one key over the closed window [now - window_s, now] - what T1 needs; a thin form
+    of p95_between(now - window_s, now + 1). None below min_samples (default: the configured
+    p95_min_n), so the UI can say "not enough data" instead of showing a single-sample number.
+    stdlib only: a sorted pick, no numpy."""
+    now = min(int(now or time.time()), int(time.time()))
+    val, n, _ = p95_between(node_id, key, now - int(window_s), now + 1, min_samples)
+    return val, n
+
+
+def options():
+    """A copy of the live store options (retention, max_points, p95_min_n) - side-effect free, so a
+    reader such as insights.py does not have to reach into the private _opts dict."""
+    return dict(_opts)
+
+
+# ---------------------------------------------------------------- B1: benchmark storage
+BENCH_COND_KEYS = ("prompt_hash", "max_tokens", "temperature")
+
+
+def _conditions(row):
+    """The comparable conditions of a run or a best row as a tuple. Two runs are only compared when all
+    three match; that is what makes a number from a different set meaningless and worth refusing."""
+    return (str(row.get("prompt_hash") or ""), int(row.get("max_tokens") or 0),
+            float(row.get("temperature") or 0.0))
+
+
+def _best_row(c, node_id, profile):
+    """One bench_best row as a dict, or None. Read through the same connection as the write, so the
+    caller sees the state the write left."""
+    r = c.execute("SELECT " + ", ".join(BENCH_COLUMNS["bench_best"]) +
+                  " FROM bench_best WHERE node_id=? AND profile=?", (node_id, profile)).fetchone()
+    if r is None:
+        return None
+    row = dict(zip(BENCH_COLUMNS["bench_best"], r))
+    row["conditions"] = {k: row[k] for k in BENCH_COND_KEYS}
+    return row
+
+
+def record_run(run, now=None):
+    """Write one benchmark run to bench_runs. This is not a telemetry sample: nothing here touches
+    samples or the rollups, so a benchmark cannot move a health state or fire an alert.
+
+    bench_best is updated only when the run's conditions match the stored best. A run with a different
+    prompt set, max_tokens or temperature is stored as itself - the measurement is real - but it is never
+    mixed into the best: the caller gets comparable=False and the i18n key bench.not_comparable. The best
+    row always describes one comparable series. Refused instead of mixed is the point of the table.
+
+    The best columns are MAX() over COALESCE because a run can measure one side and not the other (a
+    non-streamed engine has no phase split); without COALESCE SQLite's two-argument MAX returns NULL when
+    either side is NULL and would erase the stored best. Runs count only comparable runs.
+    Returns {written, comparable, best, message_key}.
+    """
+    node_id, profile = str(run.get("node_id") or ""), str(run.get("profile") or "")
+    if not node_id or not profile:
+        return {"written": 0, "comparable": False, "best": None, "message_key": "bench.no_data"}
+    ts = int(run.get("ts") or now or time.time())
+    cnd = _conditions(run)
+    out = {"written": 0, "comparable": True, "best": None, "message_key": None}
+    with _db() as c:
+        out["written"] = c.execute(
+            "INSERT INTO bench_runs (ts, node_id, profile, prompt_hash, max_tokens, temperature, "
+            "ttft_s, prefill_tok_s, decode_tok_s, tokens, wall_s, ok, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, node_id, profile, cnd[0], cnd[1], cnd[2], _num(run.get("ttft_s")),
+             _num(run.get("prefill_tok_s")), _num(run.get("decode_tok_s")),
+             int(run.get("tokens") or 0), _num(run.get("wall_s")),
+             1 if run.get("ok") else 0, str(run.get("error") or ""))).rowcount
+        stored = _best_row(c, node_id, profile)
+        if stored and _conditions(stored) != cnd:
+            out["comparable"] = False
+            out["best"] = stored
+            out["message_key"] = "bench.not_comparable"
+            return out
+        pf, dec = _num(run.get("prefill_tok_s")), _num(run.get("decode_tok_s"))
+        c.execute("INSERT INTO bench_best (node_id, profile, best_prefill_tok_s, best_decode_tok_s, runs, "
+                  "last_ts, prompt_hash, max_tokens, temperature) VALUES (?,?,?,?,1,?,?,?,?)"
+                  " ON CONFLICT (node_id, profile) DO UPDATE SET "
+                  "best_prefill_tok_s = COALESCE(MAX(best_prefill_tok_s, excluded.best_prefill_tok_s), best_prefill_tok_s, excluded.best_prefill_tok_s), "
+                  "best_decode_tok_s = COALESCE(MAX(best_decode_tok_s, excluded.best_decode_tok_s), best_decode_tok_s, excluded.best_decode_tok_s), "
+                  "runs = runs + 1, last_ts = excluded.last_ts",
+                  (node_id, profile, pf, dec, ts, cnd[0], cnd[1], cnd[2]))
+        out["best"] = _best_row(c, node_id, profile)
+    return out
+
+
+def bench_rows(node_id=None, profile=None, window_s=None, max_rows=None, now=None):
+    """Stored runs for one node, oldest first (the order a CSV reader expects), at most max_rows - the
+    same cap as /api/history. Every value is a bound parameter, the same rule as the history query.
+    window_s None reads the whole stored range. The upper bound is `now`, the same guard points() uses
+    against a clock ahead of the query. Refused runs are not stored, so every row here is a measurement."""
+    max_rows = int(max_rows or MAX_POINTS)
+    now = min(int(now or time.time()), int(time.time()))
+    sql = "SELECT " + ", ".join(BENCH_COLUMNS["bench_runs"]) + " FROM bench_runs WHERE node_id=?"
+    args = [str(node_id or "")]
+    if profile:
+        sql += " AND profile=?"
+        args.append(str(profile))
+    if window_s:
+        sql += " AND ts>=? AND ts<=?"
+        args += [now - int(window_s), now]
+    sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+    args.append(max_rows)
+    with _db() as c:
+        rows = c.execute(sql, args).fetchall()
+    return [dict(zip(BENCH_COLUMNS["bench_runs"], r)) for r in reversed(rows)]
+
+
+def bench_best(node_id=None, profile=None, conditions=None):
+    """Best values for one node+profile, or for every node when node_id is None. `conditions` is the
+    caller's set: when it differs from the stored series the answer is not a number but the refusal
+    (comparable False, message_key bench.not_comparable) with both condition sets next to each other, so
+    the UI can say why nothing is shown. Nothing here mixes two series."""
+    sql = "SELECT " + ", ".join(BENCH_COLUMNS["bench_best"]) + " FROM bench_best"
+    args = []
+    if node_id:
+        sql += " WHERE node_id=?"
+        args.append(str(node_id))
+        if profile:
+            sql += " AND profile=?"
+            args.append(str(profile))
+    sql += " ORDER BY node_id, profile LIMIT ?"
+    args.append(int(MAX_POINTS))
+    with _db() as c:
+        # The SELECT returns the columns in BENCH_COLUMNS order, so node_id is r[0] and profile r[1].
+        rows = [_best_row(c, r[0], r[1]) for r in c.execute(sql, args).fetchall()]
+    if not rows:
+        return {"rows": [], "comparable": True, "message_key": "bench.no_data"}
+    if conditions and len(rows) == 1 and _conditions(rows[0]) != _conditions(conditions):
+        return {"rows": rows, "comparable": False, "message_key": "bench.not_comparable",
+                "stored": {k: rows[0][k] for k in BENCH_COND_KEYS},
+                "requested": {k: conditions.get(k) for k in BENCH_COND_KEYS}}
+    return {"rows": rows, "comparable": True, "message_key": None}
+
+
+def bench_nodes(limit=200):
+    """Node ids that have stored benchmark runs (newest first). Kept apart from store.nodes(), which
+    lists telemetry nodes: a node with benchmarks but no samples is a benchmark node, and the benchmark
+    page must not read the telemetry list."""
+    with _db() as c:
+        rows = c.execute("SELECT node_id, MAX(ts) AS m FROM bench_runs GROUP BY node_id "
+                         "ORDER BY m DESC LIMIT ?", (int(limit),)).fetchall()
+    return [r[0] for r in rows]
 
 
 def stats(now=None):
@@ -504,8 +769,12 @@ def stats(now=None):
         roll = c.execute("SELECT COUNT(*) FROM rollups").fetchone()[0]
         by_level = {r[0]: r[1] for r in c.execute("SELECT level, COUNT(*) FROM rollups GROUP BY level")}
         cols = [r[1] for r in c.execute("PRAGMA table_info(rollups)")]
+        bench_rows_n = c.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0]
+        bench_best_n = c.execute("SELECT COUNT(*) FROM bench_best").fetchone()[0]
+        bench_cols = {t: [r[1] for r in c.execute(f"PRAGMA table_info({t})")] for t in BENCH_COLUMNS}
     return {"db": str(DB_PATH), "raw": raw, "rollups": roll, "by_level": by_level,
-            "rollup_columns": cols, "opts": dict(_opts)}
+            "rollup_columns": cols, "opts": dict(_opts),
+            "bench_runs": bench_rows_n, "bench_best": bench_best_n, "bench_columns": bench_cols}
 
 
 def close():

@@ -15,6 +15,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -200,7 +201,7 @@ _spec.loader.exec_module(engines)
 # states and transition alerts. Loaded by path like engines.py; absent modules just mean no data.
 # store is registered in sys.modules, so health.py and engines.py reuse this instance (one connection,
 # the _opts set by store.init()) instead of loading their own copy by path.
-for _name in ("store", "health", "alerts"):
+for _name in ("store", "health", "alerts", "insights"):
     try:
         _hspec = _ilu.spec_from_file_location(_name, ROOT / f"{_name}.py")
         globals()[_name] = _ilu.module_from_spec(_hspec)
@@ -209,6 +210,28 @@ for _name in ("store", "health", "alerts"):
             sys.modules["store"] = globals()[_name]
     except Exception:
         globals()[_name] = None
+
+# One resolution point for the history DB: DB_PATH (config folder or CD_HISTORY_DB) and the history
+# options go into store.py at load time, not only when the sampler starts - with history disabled, or
+# before the first sampler round, the read routes would otherwise use store.py's own default and options.
+# Applied after CFG is known; history_cfg() is defined further down, so the block is read inline here.
+if store is not None:
+    try:
+        _h = {k: v for k, v in (CFG.get("history") or {}).items()
+              if k in ("max_points", "raw_retention_s", "retention_s", "check_writes", "p95_min_n")}
+        store.init(DB_PATH, **{k: int(v) for k, v in _h.items()})
+    except Exception as _ex:
+        print(f"store.init: {type(_ex).__name__}: {_ex}", flush=True)
+
+# B1 (bench.py): the benchmark core, loaded by path like the modules above, so a missing or broken
+# bench.py cannot break the request path. bench.py writes nothing and calls nothing: server.py is the
+# runner and the only writer of the bench tables.
+try:
+    _bspec = _ilu.spec_from_file_location("bench", ROOT / "bench.py")
+    globals()["bench"] = _ilu.module_from_spec(_bspec)
+    _bspec.loader.exec_module(globals()["bench"])
+except Exception:
+    globals()["bench"] = None
 
 
 I18N_DIR = ROOT / "i18n"
@@ -358,6 +381,11 @@ def probe(host, port):
 
 DISC = {}            # host -> {"at": t, "servers": [...]}
 DISC_LOCK = threading.Lock()
+# B1: last discovery entry per node id (service@host:port), also after a poll error dropped the host
+# from DISC. A loaded engine that times out once falls out of discovery, and the benchmark route must
+# still reach the idle check so it can refuse (bench.not_idle / bench.engine_busy) instead of answering
+# "no data". Bounded: one entry per host and scanned port, replaced on every successful scan.
+SRV_SEEN = {}
 
 
 DISC_BUSY = set()
@@ -399,7 +427,21 @@ def _scan(machine, known):
         servers = [s for s in ex.map(lambda p: keep.get(p) or probe(host, p), open_ports) if s]
     with DISC_LOCK:
         DISC[host] = {"at": time.time(), "servers": servers}
+        for s in servers:
+            if not s.get("auth_error"):
+                SRV_SEEN[f'{s["service"]}@{host}:{s["port"]}'] = dict(s)
     return servers
+
+
+def query_params(q):
+    """The query string of a GET route as a dict, URL-decoded (%40 -> @, %3A -> :, + -> space). A node id
+    always contains @ and :, and the UI sends it through encodeURIComponent, so a plain split would keep
+    "maya%40127.0.0.1%3A8080" and find no engine. One parser for /api/history, /api/insights and the bench
+    routes, so all of them read the same value; the last occurrence of a key wins, like before."""
+    try:
+        return dict(urllib.parse.parse_qsl(q or "", keep_blank_values=True))
+    except ValueError:
+        return {}
 
 
 def num(v, default=None):
@@ -769,7 +811,8 @@ def collect_all(sampler=False):
 
 # ---------------------------------------------------------------- H1 + H2: sampler and history storage
 HIST_DEFAULTS = {"enabled": True, "max_points": 500, "raw_retention_s": 86400,
-                 "retention_s": 2592000, "check_writes": 200}
+                 "retention_s": 2592000, "check_writes": 200,
+                 "p95_min_n": 20}     # T1: minimum samples for a p95, configurable (config.json history)
 HIST_RANGES = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000}
 SKIP_AFTER = 5             # cost control: an unreachable host is not polled every interval
 
@@ -859,6 +902,159 @@ def start_sampler():
     t.start()
     SAMPLER["thread"] = t
     return t
+
+
+# ---------------------------------------------------------------- B1: benchmark (sequential, stored)
+BENCH_MAX_ROWS = 500          # rows per response, the same cap as /api/history (max_points)
+BENCH_LOCK = threading.Lock()
+BENCH_STATE = {"active": False, "node": None, "profile": None, "started": 0, "runs": 0}
+
+
+def bench_resolve(node_id):
+    """Node id -> the engine it runs on, through the existing discovery layer (the same id collect()
+    builds: service@host:port). No second way to reach an engine, no new HTTP client.
+    When the live discovery has lost the engine (a poll error makes collect_machine drop the host and
+    rescan, which is exactly what happens on a loaded engine), the last discovery entry for that id is
+    used, so the run still reaches the idle check and is refused there instead of answering no data."""
+    node_id = str(node_id or "").strip()
+    for machine in CFG.get("machines") or []:
+        host = machine["host"]
+        for s in discover(machine) or []:
+            if f'{s["service"]}@{host}:{s["port"]}' == node_id:
+                return _bench_srv(node_id, s, machine)
+    with DISC_LOCK:
+        s = SRV_SEEN.get(node_id)
+    if s:
+        machine = next((m for m in CFG.get("machines") or [] if m["host"] == s["host"]), None)
+        if machine is not None:          # a host removed from the config is not benchmarked
+            return _bench_srv(node_id, s, machine, stale=True)
+    return None
+
+
+def _bench_srv(node_id, s, machine, stale=False):
+    return {"id": node_id, "url": s["url"], "key": s.get("key"), "service": s["service"],
+            "adapter": bool(s.get("adapter")), "host": s["host"], "port": s["port"],
+            "name": machine.get("name") or s["host"], "stale": stale}
+
+
+def bench_in_flight(srv):
+    """Requests in flight on that engine, from a FRESH poll right before the run - not from the sampler
+    snapshot. The snapshot can be up to one cache window old, and a run started on it was measured while
+    two requests were running (refused only 2.6 s later): a benchmark on a loaded engine measures the
+    load, not the engine. The poll goes through the existing engine layer (engines.poll for third-party
+    adapters, /v1/status for our own engine), under a separate state id (<id>#bench-idle), so it does not
+    shorten the sampler's rate window or consume its TTFT bucket deltas.
+    Returns None when the engine does not answer or reports nothing - None is not treated as idle
+    (nothing is guessed), the run is then refused with bench.not_idle. No nvidia-smi, no shell, no miner."""
+    probe = {"id": srv["id"] + "#bench-idle", "name": srv.get("name") or srv["id"], "host": srv.get("host"),
+             "port": srv.get("port"), "service": srv["service"]}
+    try:
+        if srv.get("adapter"):
+            if engines is None or srv["service"] not in getattr(engines, "POLL", {}):
+                return None
+            d = engines.poll(srv, probe)
+            if not d.get("online", True):
+                return None
+            v = num(d.get("in_flight"))
+        else:
+            st = get({"url": srv["url"], "key": srv.get("key")}, "/v1/status")
+            act = (st or {}).get("activity") if isinstance(st, dict) else None
+            v = num((act or {}).get("in_flight")) if isinstance(act, dict) else None
+        return int(v) if v is not None else None
+    except Exception as ex:
+        log_error(f"bench idle check {srv['id']}: {type(ex).__name__}: {ex}")
+        return None
+
+
+def bench_gate_warning(node, runs):
+    """Miner-gate pauses caused by the load are only reported here, never acted on (no miner start/stop,
+    no sudo): a benchmark on a production engine can trigger a gate pause, and the reader must see that
+    the numbers may have been measured while the gate changed. Read from the existing miner cache."""
+    host = node.get("host")
+    st = (miner_status().get(host) or {}) if (CFG.get("miners") or {}).get(host) else {}
+    if st.get("paused"):
+        return {"key": "bench.warn_gate", "params": {"host": host, "runs": int(runs)}}
+    return None
+
+
+def bench_run(node_id, profile, max_runs=None):
+    """One sequential benchmark set against one engine, under the global lock.
+    A second request while a run is active gets 429 with bench.busy - never a parallel run, because two
+    runs at the same engine are not the same measurement. Before every run the engine must be idle.
+    Runs are written to bench_runs and (only when the conditions match the stored series) to bench_best;
+    nothing is written to samples or the rollups, so a benchmark run cannot change a health state.
+    Returns (http_code, payload)."""
+    if not BENCH_LOCK.acquire(blocking=False):
+        return 429, {"ok": False, "node": node_id, "busy": True, "message_key": "bench.busy",
+                     "errors": [M("bench.busy")],
+                     "active": {"node": BENCH_STATE["node"], "profile": BENCH_STATE["profile"],
+                                "runs": BENCH_STATE["runs"]}}
+    try:
+        BENCH_STATE.update(active=True, node=node_id, profile=str(profile or ""), started=time.time(), runs=0)
+        srv = bench_resolve(node_id)
+        if not srv:
+            return 200, {"ok": True, "node": node_id, "runs": [], "count": 0,
+                         "nodes": store.bench_nodes(), "message_key": "bench.no_data",
+                         "error": M("bench.no_data")}
+        res = bench.run_set(srv, profile, bench_in_flight, max_runs=max_runs)
+        stored, refused = [], []
+        for run in res["runs"]:
+            if run.get("refused"):
+                refused.append(run)
+                continue
+            out = store.record_run(run)
+            stored.append({**run, "stored": out["best"]})
+            if not out["comparable"]:
+                res["message_key"] = "bench.not_comparable"
+                res["not_comparable"] = {"stored": out["best"].get("conditions"),
+                                         "run": {k: run.get(k) for k in ("prompt_hash", "max_tokens",
+                                                                        "temperature")}}
+        best = store.bench_best(node_id, res["profile"], {"prompt_hash": res["prompt_hash"],
+                                                          "max_tokens": res["max_tokens"],
+                                                          "temperature": res["temperature"]})
+        warn = bench_gate_warning(srv, len(res["runs"]))
+        payload = {"ok": True, "node": node_id, "profile": res["profile"],
+                   "conditions": {"prompt_hash": res["prompt_hash"], "max_tokens": res["max_tokens"],
+                                  "temperature": res["temperature"]},
+                   "count": len(res["runs"]), "runs": res["runs"],
+                   "stored": len(stored), "best": best.get("rows") or [],
+                   "comparable": best.get("comparable", True),
+                   "not_comparable": res.get("not_comparable"),
+                   "message_key": res.get("message_key"),
+                   "warning_key": warn["key"] if warn else None,
+                   "warning_params": warn["params"] if warn else None}
+        if refused:
+            payload["refused"] = refused
+        BENCH_STATE["runs"] = len(res["runs"])
+        return 200, payload
+    except Exception as ex:
+        log_error(f"bench run {node_id}: {type(ex).__name__}: {ex}")
+        return 500, {"ok": False, "errors": [M("bench.failed", e=f"{type(ex).__name__}: {ex}")]}
+    finally:
+        BENCH_STATE["active"] = False
+        BENCH_LOCK.release()
+
+
+def _cond_text(c):
+    """Conditions of a series as one short line (prompt_hash/max_tokens/temperature) for a refusal text."""
+    if not isinstance(c, dict):
+        return "?"
+    return f'{c.get("prompt_hash")}/{c.get("max_tokens")}/{c.get("temperature")}'
+
+
+def bench_csv(rows, columns):
+    """CSV with an English header and raw numbers, no formatting: this is the file that is compared
+    across machines. None stays an empty field instead of becoming 0. Values are quoted by the stdlib csv
+    writer, so an error text with a comma stays one field (a plain join would split the row)."""
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(columns)
+    for r in rows:
+        w.writerow(["" if r.get(c) is None else str(r.get(c)) for c in columns])
+    return buf.getvalue()
+
 
 
 
@@ -1231,6 +1427,7 @@ def apply_config(new, miners=None):
     hist["check_writes"] = max(1, min(10000, hist["check_writes"]))
     hist["retention_s"] = max(60, hist["retention_s"])
     hist["raw_retention_s"] = max(60, min(hist["retention_s"], hist["raw_retention_s"]))
+    hist["p95_min_n"] = max(1, min(10000, hist["p95_min_n"]))
     if err:
         return False, err
     restart = int(new.get("port", CFG["port"])) != CFG["port"] or str(new.get("host", CFG["host"])) != CFG["host"]
@@ -1355,7 +1552,7 @@ class H(BaseHTTPRequestHandler):
         """Client language: ?lang= > cookie cd_lang > Accept-Language > English."""
         import re as _re
         codes = {l["code"] for l in i18n_langs()}
-        q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)
+        q = query_params(self.path.partition("?")[2])
         c = SimpleCookie(self.headers.get("Cookie") or "")
         for cand in [q.get("lang"), c["cd_lang"].value if c.get("cd_lang") else None,
                      *_re.findall(r"([a-z]{2})", (self.headers.get("Accept-Language") or "").lower())]:
@@ -1408,7 +1605,7 @@ class H(BaseHTTPRequestHandler):
         per node. Stays language-independent: the client renders message_key in its own language, like
         auth_state in /api/discover. Without a node the stored node ids are listed so the UI can pick one.
         An unknown range falls back to 1h instead of erroring, so an old link keeps working."""
-        params = dict(x.split("=", 1) for x in q.split("&") if "=" in x)
+        params = query_params(q)
         node = str(params.get("node") or "").strip()[:120]
         rng = str(params.get("range") or "1h").strip().lower()
         if rng not in HIST_RANGES:
@@ -1431,6 +1628,125 @@ class H(BaseHTTPRequestHandler):
                                 "window_s": HIST_RANGES[rng], "max_points": max_points,
                                 "count": len(pts), "points": pts,
                                 "message_key": "hist.no_data" if not pts else None})
+
+    # --- B1: benchmark (run, history, export)
+    def _bench_params(self, q):
+        """Shared parsing for the three bench routes: the same URL-decoding parser (query_params) and the
+        same node/range handling and 500-row cap as /api/history, same parameter binding in the store
+        queries. An unknown range falls back to 1h."""
+        params = query_params(q)
+        node = str(params.get("node") or "").strip()[:120]
+        rng = str(params.get("range") or "1h").strip().lower()
+        if rng not in HIST_RANGES:
+            rng = "1h"
+        try:
+            max_rows = min(HIST_DEFAULTS["max_points"], max(1, int(params.get("max_points") or
+                                                               HIST_DEFAULTS["max_points"])))
+        except (TypeError, ValueError):
+            max_rows = HIST_DEFAULTS["max_points"]
+        # An empty profile stays empty here: the read routes then show every stored profile, while the
+        # run route falls back to the default set (bench.py), because a run needs a defined prompt set.
+        profile = str(params.get("profile") or "").strip()[:40]
+        return node, rng, max_rows, profile
+
+    def _bench_conditions(self, profile):
+        """The fixed conditions of the prompt set as it is defined in code today. A stored run is only
+        comparable with a stored run when all three match, so this is what the read routes compare against."""
+        if bench is None:
+            return None
+        pr = bench.norm_profile(profile)
+        return {"prompt_hash": bench.prompt_hash(pr), "max_tokens": int(bench.MAX_TOKENS),
+                "temperature": float(bench.TEMPERATURE)}
+
+    def _bench(self, q):
+        """GET /api/bench?node=<id>&profile=<name> - one sequential benchmark set against one engine.
+        Without a node the nodes that have stored results are listed, like /api/history. A second request
+        while a run is active is 429 with bench.busy, never a parallel run."""
+        node, _, max_rows, profile = self._bench_params(q)
+        if store is None or bench is None:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py or bench.py missing")]})
+        try:
+            if not node:
+                return self._json(200, {"ok": True, "nodes": store.bench_nodes(), "count": 0, "runs": [],
+                                        "message_key": "bench.no_data"})
+            code, payload = bench_run(node, profile or bench.DEFAULT_PROFILE, max_runs=max_rows)
+        except Exception as ex:
+            log_error(f"bench: {type(ex).__name__}: {ex}")
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                                    "message_key": "hist.storage_error"})
+        return self._json(code, payload)
+
+    def _bench_history(self, q):
+        """GET /api/bench/history?node=&range=1h|24h|7d|30d - the stored runs through the same range
+        switch as H2, max 500 rows per response, same cap and same parameter binding as /api/history."""
+        node, rng, max_rows, profile = self._bench_params(q)
+        if store is None:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+        try:
+            if not node:
+                return self._json(200, {"ok": True, "nodes": store.bench_nodes(), "count": 0, "runs": [],
+                                        "message_key": "bench.no_data"})
+            rows = store.bench_rows(node, profile, HIST_RANGES[rng], max_rows)
+            # The comparison is against the conditions the fixed set uses today: a stored best from a
+            # different set is a different series, so it is refused instead of being mixed in.
+            best = store.bench_best(node, profile or None, self._bench_conditions(profile))
+        except Exception as ex:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                                    "message_key": "hist.storage_error"})
+        return self._json(200, {"ok": True, "node": node, "range": rng, "window_s": HIST_RANGES[rng],
+                                "max_rows": max_rows,
+                                "conditions": best.get("stored") or best.get("requested"),
+                                "count": len(rows), "runs": rows, "best": best.get("rows") or [],
+                                "comparable": best.get("comparable", True),
+                                "stored": best.get("stored"), "requested": best.get("requested"),
+                                "message_key": best.get("message_key") or ("bench.no_data" if not rows else None)})
+
+    def _bench_export(self, q):
+        """GET /api/bench/export?node=&format=csv|json - stored runs and bests. CSV header in English,
+        raw numbers, no formatting, so the file is comparable across machines. Same 500-row cap and the
+        same bound parameters as the history route. Read-only: an export never runs a benchmark."""
+        node, rng, max_rows, profile = self._bench_params(q)
+        fmt = str(query_params(q).get("format") or "csv").strip().lower()
+        if fmt not in ("csv", "json"):
+            fmt = "csv"
+        if store is None:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+        if not node:
+            # The export is per node (the CSV compares one engine across months and machines), so a
+            # request without one is refused with its reason instead of answering JSON that the
+            # client would save under a .csv name. 400 + i18n key; the node list says what to pick.
+            return self._json(400, {"ok": False, "message_key": "bench.export_no_node",
+                                    "errors": [M("bench.export_no_node")], "nodes": store.bench_nodes()})
+        try:
+            rows = store.bench_rows(node, profile or None, HIST_RANGES[rng], max_rows)
+            best = store.bench_best(node, profile or None, self._bench_conditions(profile))
+            best_rows = best.get("rows") or []
+            comparable = best.get("comparable", True)
+        except Exception as ex:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                                    "message_key": "hist.storage_error"})
+        if fmt == "json":
+            return self._json(200, {"ok": True, "node": node, "range": rng, "count": len(rows),
+                                    "runs": rows, "best": best_rows, "comparable": comparable,
+                                    "message_key": best.get("message_key") or ("bench.no_data" if not rows else None)})
+        # The best block is separated by a blank line: one header per block keeps every row comparable
+        # across machines, and no value is formatted or rounded here.
+        body = (bench_csv(rows, store.BENCH_COLUMNS["bench_runs"]) + "\n" +
+                bench_csv(best_rows, store.BENCH_COLUMNS["bench_best"])).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if not comparable:
+            # The refusal is a comment line, not a value: the numbers in the file stay what they are.
+            # English like the header, with both condition sets, so the file explains itself.
+            note = T("en", "bench.not_comparable", stored=_cond_text(best.get("stored")),
+                     requested=_cond_text(best.get("requested")))
+            body = b"# " + note.replace("\n", " ").encode() + b"\n" + body
+        self.send_header("Content-Disposition", f'attachment; filename="cluster-dashboard-bench'
+                         f'-{time.strftime("%Y-%m-%d")}.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     # --- Login
     def _client(self):
@@ -1561,6 +1877,30 @@ class H(BaseHTTPRequestHandler):
             return self._json(200, sorted(n.name for n in BG_DIR.glob("*") if BG_RE.fullmatch(n.name)))
         if p == "/api/history":
             return self._history(q)
+        # B1: bench runs, stored history and export. Read routes: no shell, no miner, no sudo. The run
+        # route is the only one that sends a request to an engine, and only under the bench lock.
+        if p == "/api/bench":
+            return self._bench(q)
+        if p == "/api/bench/history":
+            return self._bench_history(q)
+        if p == "/api/bench/export":
+            return self._bench_export(q)
+        # B3 (read-only): rule-based insights from stored history. Guarded so a broken insights.py
+        # cannot break the request path; insights.py writes nothing and fires nothing.
+        if p == "/api/insights":
+            try:
+                params = query_params(q)
+                node = str(params.get("node") or "").strip()[:120]
+                rng = str(params.get("range") or "1h").strip().lower()
+                if rng not in HIST_RANGES:
+                    rng = "1h"
+                if insights is None or store is None:
+                    return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="insights.py missing")]})
+                d = insights.evaluate(node, rng)
+                return self._json(200, {"ok": True, "title": M("ins.title"), "insights": d})
+            except Exception as ex:
+                log_error(f"insights: {type(ex).__name__}: {ex}")
+                return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")]})
         if p == "/api/all":
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)

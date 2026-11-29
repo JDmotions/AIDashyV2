@@ -158,7 +158,6 @@ TTFT_MAX = 500     # size of the fallback window, same as the store's max_points
 
 
 # ------------------------------------------------------------------ T1: p95, context utilisation, throttle codes
-TTFT_KEY = "ttft"       # store.py key of the raw per-request TTFT samples, in seconds
 # The percentile definition (nearest rank, q = store.P95_Q, min_n = store.P95_MIN_N) lives only in
 # store.py; engines.py reaches it through _store_module(), see percentile() below.
 P95_WINDOW_S = 3600     # default window = the 1h range of the range switch (p95 is per range, not global)
@@ -218,6 +217,11 @@ def _store_module():
     return _STORE_MOD
 
 
+# The key of the raw per-request TTFT samples (seconds) is store.TTFT_KEY - one definition, read through
+# the same seam as the percentile; "ttft" only when store.py is missing (then nothing is stored anyway).
+TTFT_KEY = getattr(_store_module(), "TTFT_KEY", None) or "ttft"
+
+
 def p95_min_n():
     """Minimum sample count for a p95 (store.P95_MIN_N); None without store.py."""
     m = _store_module()
@@ -233,7 +237,7 @@ def percentile(values, q=None, min_n=None):
     return m.percentile(values, m.P95_Q if q is None else q, min_n)
 
 
-def ttft_samples(node_id, P, base, now=None):
+def ttft_samples(node_id, P, base, now=None, scale=1.0):
     """Per-request TTFT samples in seconds from the histogram bucket deltas between two polls.
     Buckets are cumulative counts, so a percentile needs the delta of the last poll, not the mean:
     pmean() would report one number for all requests since start. Each new request in a bucket is
@@ -246,17 +250,21 @@ def ttft_samples(node_id, P, base, now=None):
     prev = _TTFT_PREV.get(node_id)
     out = []
     if prev:
-        # le values are cumulative, so sort them as numbers ("+Inf" last) and delta against the
-        # previous bucket; the midpoint of two le boundaries is the sample value.
+        # le counts are cumulative: requests of one bucket = its count minus the count of the bucket
+        # below, taken as the delta between two polls. The first finite bucket starts at 0; the open
+        # +Inf bucket has no upper bound and cannot give a midpoint. `scale` converts the histogram's
+        # unit to seconds (Triton reports milliseconds).
         order = sorted(cur, key=lambda le: math.inf if le == "+Inf" else float(le))
-        for i, le in enumerate(order):
-            lo = None if i == 0 else (0.0 if order[i - 1] == "+Inf" else float(order[i - 1]))
-            if lo is None or le == "+Inf":
-                continue                      # the open bucket cannot give a midpoint
+        lo, below_cur, below_prev = 0.0, 0, 0
+        for le in order:
+            if le == "+Inf":
+                break
             hi = float(le)
-            d = cur[le] - prev.get(le, 0)
-            for _ in range(min(int(d), TTFT_MAX - len(out))):
-                out.append((lo + hi) / 2)
+            d = (cur[le] - below_cur) - (prev.get(le, 0) - below_prev)
+            below_cur, below_prev = cur[le], prev.get(le, 0)
+            for _ in range(min(max(0, int(d)), TTFT_MAX - len(out))):
+                out.append((lo + hi) / 2 * scale)
+            lo = hi
             if len(out) >= TTFT_MAX:
                 break
     _TTFT_PREV[node_id] = cur
@@ -399,13 +407,13 @@ def blank(pub, engine=None):
     }
 
 
-def fill_t1(d, P, base=None, used=None, window_s=None):
+def fill_t1(d, P, base=None, used=None, window_s=None, scale=1.0):
     """T1 fields of one node: p95 over the stored TTFT samples, context utilisation, throttle codes.
     Only what the engine actually reports is filled; a field the adapter cannot measure stays None,
     and p95 stays None below min_n samples with the i18n reason (t1.no_data) next to it."""
     if P:
         if base:
-            d["ttft_samples"] = ttft_samples(d["id"], P, base)
+            d["ttft_samples"] = ttft_samples(d["id"], P, base, scale=scale)
         d["throttle"] = throttle_codes(P)
     r = ttft_p95(d["id"], window_s)
     d["ttft_p95_ms"] = None if r["p95"] is None else round(r["p95"] * 1000, 1)
@@ -716,7 +724,7 @@ def poll_triton(srv, pub):
         d["speculation"] = [f"{r.get('req', 0):.1f} req/s"] if r.get("req") else []
         # T1: Triton's first-response histogram is per request, so it can feed the percentile; the
         # throttle codes are read from the same exposition when the exporter reports them.
-        fill_t1(d, P, "nv_inference_first_response_histogram_ms")
+        fill_t1(d, P, "nv_inference_first_response_histogram_ms", scale=0.001)   # ms -> s
     d["in_flight"] = int(running)
     return _finish(d, running > 0, dec)
 

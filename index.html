@@ -90,6 +90,21 @@ button:hover{color:var(--ink);border-color:var(--accent)}
 .sw.on{background:var(--warn)} .sw.on::after{left:21px}
 .sw.pend{opacity:.55;cursor:wait} .sw:disabled{opacity:.35;cursor:not-allowed}
 .foot{color:var(--muted);font-size:11.5px;margin-top:14px}
+/* ---- B2: health badges on node cards + benchmark page ---- */
+.badge{display:inline-flex;align-items:baseline;gap:8px;margin:6px 0 0;font-size:11px;
+  border-radius:999px;padding:2px 10px;max-width:100%}
+.badge .bdg{font-weight:600;text-transform:uppercase;letter-spacing:.6px}
+.badge .bwhy{color:var(--muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge.b-ok{background:rgba(52,211,153,.14)} .badge.b-ok .bdg{color:var(--ok)}
+.badge.b-degraded{background:rgba(251,191,36,.14)} .badge.b-degraded .bdg{color:var(--warn)}
+.badge.b-stuck,.badge.b-offline{background:rgba(251,113,133,.14)} .badge.b-stuck .bdg,.badge.b-offline .bdg{color:var(--bad)}
+.miner{flex-wrap:wrap} .miner .badge{flex:1 1 100%;max-width:100%;margin:0 0 2px}
+.nd{font-size:10.5px;font-weight:400;color:var(--muted)}
+.bench-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 10px}
+.bench-bar button{padding:4px 10px}
+.bench-bar button.on{color:var(--ink);border-color:var(--accent)}
+.bench-bar select{background:var(--inset);border:1px solid var(--line2);border-radius:8px;color:var(--ink);padding:5px 8px;font:12px var(--font)}
+#benchRuns{margin-top:14px}
 /* ---- Collapsible header + auto-hide on scroll ---- */
 header{transition:transform .25s ease}
 .hdtog{display:none;margin-left:auto;padding:4px 10px;font-size:13px;line-height:1}
@@ -244,6 +259,12 @@ body.th-grad table th,body.th-img table th,body.th-cus table th{background:trans
     <div class="card" style="--nc:var(--accent)"><div class="sec"><span data-i18n="sec.compare"></span> <span class="scope" data-i18n="sec.compare_hint"></span></div><table id="cmp"></table></div>
     <div class="card" style="--nc:var(--accent)"><div class="sec" data-i18n="sec.requests"></div><table id="reqs"></table></div>
   </div>
+  <div class="card" id="bench" style="--nc:var(--accent)">
+    <div class="sec"><span data-i18n="bench.title"></span> <span class="scope" data-i18n="bench.hint"></span></div>
+    <div class="bench-bar" id="benchBar" data-sig=""></div>
+    <div id="benchBest"></div>
+    <div id="benchRuns"></div>
+  </div>
   <div class="foot" id="foot" data-i18n="foot"></div>
 </main>
 <nav id="tabs"></nav>
@@ -274,13 +295,34 @@ let HIDE=DEMO||(QP.has("hideip")?QP.get("hideip")==="1":localStorage.getItem('cd
 const ip=h=>HIDE?'•••.•••.•.'+String(h||'').split('.').pop().replace(/./g,'•'):esc(h);
 const hps=v=>{if(v==null)return"–";const u=["H/s","kH/s","MH/s","GH/s","TH/s","PH/s"];let i=0;while(v>=1000&&i<u.length-1){v/=1000;i++}return n(v,2)+" "+u[i]};
 let SHOWN_MINER=new Set();
+// B2: health states (/api/all -> health.nodes/health.miners) as badges. The reason is
+// {key, params} and is rendered through t() so placeholders are filled in both languages;
+// the whole t() output is escaped (params can contain server-provided error strings).
+function healthBadge(h){
+  if(!h) return "";
+  const r=h.reason||{};
+  return `<div class="badge b-${esc(h.state)}"><span class="bdg">${esc(t("health."+h.state))}</span>`
+    +(r.key?`<span class="bwhy">${esc(t(r.key,r.params||{}))}</span>`:"")+"</div>";
+}
+// Miner states come from health.miners as {key:"miner.stuck", params:{host, unit}}
+function minerBadge(host){
+  const h=LAST&&LAST.health&&LAST.health.miners?LAST.health.miners[host]:null;
+  if(!h) return "";
+  return healthBadge({...h});
+}
+// T1: p95 below min samples carries its reason; every other None field shows t1.no_report
+function t1Text(d){
+  const r=d.ttft_p95_reason;
+  return r?t(r.key,r.params||{}):t("t1.no_report");
+}
 function minerBox(host){
   if(DEMO) return "";
   const m=LAST?.miners?.[host]; if(!m||SHOWN_MINER.has(host)) return ""; SHOWN_MINER.add(host);
+  const mb=minerBadge(host);
   const pend=m.pending, on=pend?pend==="start":!!m.running;
   const info=!m.available?esc(m.note_code?t(m.note_code):m.note||t("miner.na")):pend?(pend==="start"?t("miner.starting"):t("miner.stopping")):m.running?
     `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:m.paused?t("miner.paused"):t("miner.off");
-  return `<div class="miner"><span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
+  return `<div class="miner">${mb}<span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
 }
 async function minerToggle(host,action,btn){
   const name=(LAST.nodes.find(d=>d.host===host)||{}).machine||host;
@@ -297,7 +339,7 @@ const isBusy=d=>d.online&&(d.state&&d.state!=="idle"&&d.state!=="loaded"||d.in_f
 
 function card(d){
   const c=colorOf(d);
-  if(!d.online) return `<div class="card" style="--nc:var(--bad)"><div class="nh"><span class="dot off"></span><div><h2>${esc(d.name)}</h2><div class="sub">${esc(d.machine||"")}${d.role?" · "+esc(d.role):""} · ${ip(d.host)}${d.port?":"+d.port:""}</div></div>${d.ui?`<a href="${esc(d.ui)}" target="_blank">${t("node.open")}</a>`:""}</div><div class="err">${d.port?t("node.offline"):t("node.no_engine")}<br>${esc(d.error_code?t(d.error_code,d.error_params):d.error)}</div>${minerBox(d.host)}</div>`;
+  if(!d.online) return `<div class="card" style="--nc:var(--bad)"><div class="nh"><span class="dot off"></span><div><h2>${esc(d.name)}</h2><div class="sub">${esc(d.machine||"")}${d.role?" · "+esc(d.role):""} · ${ip(d.host)}${d.port?":"+d.port:""}</div></div>${d.ui?`<a href="${esc(d.ui)}" target="_blank">${t("node.open")}</a>`:""}</div>${healthBadge(LAST?.health?.nodes?.[d.id])}<div class="err">${d.port?t("node.offline"):t("node.no_engine")}<br>${esc(d.error_code?t(d.error_code,d.error_params):d.error)}</div>${minerBox(d.host)}</div>`;
   const T=d.totals, busy=isBusy(d), h=d.history;
   const vramU=d.gpus.reduce((a,g)=>a+(g.mem_used||0),0), vramT=d.gpus.reduce((a,g)=>a+(g.mem_total||0),0);
   const powU=d.gpus.reduce((a,g)=>a+(g.power||0),0), powL=d.gpus.reduce((a,g)=>a+(g.power_limit||0),0);
@@ -305,6 +347,7 @@ function card(d){
   const chips=[d.engine&&(/^\d/.test(d.engine)?`v${d.engine}`:d.engine),d.quant,d.kv&&`KV ${d.kv}`,d.context&&`${big(d.context)} ctx`,...(d.speculation||[]),d.vision&&"Vision",d.cuda&&`CUDA ${d.cuda}`,d.driver&&t("chip.driver",{v:d.driver})].filter(Boolean);
   let html=`<div class="card" style="--nc:${c}">
   <div class="nh"><span class="dot ${busy?"busy":"idle"}"></span><div><h2>${esc(d.name)} <span class="on">${t("node.on",{machine:esc(d.machine||"")})}</span></h2><div class="sub">${d.role?esc(d.role)+" · ":""}${ip(d.host)}:${d.port} · up ${dur(d.uptime_s)} · ${d.latency_ms} ms</div></div><a href="${esc(d.ui)}" target="_blank">${t("node.monitor")}</a></div>
+  ${healthBadge(LAST?.health?.nodes?.[d.id])}
   <div class="model">${esc(d.model_label||d.model)}</div>
   <div class="chips">${chips.map(x=>`<span class="chip">${esc(x)}</span>`).join("")}</div>
   ${minerBox(d.host)}
@@ -345,6 +388,9 @@ function card(d){
    <div class="st"><b>${d.last.decode!=null?n(d.last.decode,1):"–"}</b><span>${t("st.last_decode")}</span></div>
    ${d.kv_usage!=null?`<div class="st"><b>${n(d.kv_usage,1)} %</b><span>${t("st.kv")}</span></div>`:""}
    ${d.ttft_ms!=null?`<div class="st"><b>${n(d.ttft_ms)} ms</b><span>${t("st.ttft")}</span></div>`:""}
+   <div class="st"${d.ttft_p95_ms!=null&&d.ttft_p95_exact===false?` title="${esc(t("t1.p95_approx"))}"`:""}><b>${d.ttft_p95_ms!=null?(d.ttft_p95_exact===false?"≈ ":"")+n(d.ttft_p95_ms,1)+" ms":`<span class="nd">${esc(t1Text(d))}</span>`}</b><span>${t("t1.ttft_p95",{range:t("hist.range_1h")})}</span></div>
+   <div class="st"><b>${d.context_util!=null?n(d.context_util,1)+" %":`<span class="nd">${esc(t("t1.no_report"))}</span>`}</b><span>${t("t1.context_util")}</span></div>
+   <div class="st"><b>${Array.isArray(d.throttle)?(d.throttle.length&&!(d.throttle.length===1&&d.throttle[0]==="none")?esc(d.throttle.join(" ")):esc(t("t1.throttle_none"))):`<span class="nd">${esc(t("t1.no_report"))}</span>`}</b><span>${t("t1.throttle")}</span></div>
   </div>${d.models_loaded?.length>1?`<div class="sub" style="margin-top:8px">${t("node.models",{list:esc(d.models_loaded.join(", "))})}</div>`:""}`;
   if(d.tiers){const r=d.tiers;html+=`<div class="sec">${t("sec.tiers")} <span class="scope">Maya</span></div>
    ${row(t("row.vram_slots"),pct(r.vram_used,r.vram_slots),`${n(r.vram_used)} / ${n(r.vram_slots)}`,101,101)}
@@ -395,6 +441,141 @@ function requests(nodes){
   $("#reqs").innerHTML=h;
 }
 
+// ---- B2: benchmark page (display layer only; /api/bench* from B1's server.py) ----
+// One-shot reads: the list on page load / tab open, the history on a range or node
+// switch. No poll loop of its own — telemetry on this page comes from /api/all.
+// Response shapes (B1 contract, the UI follows the route): /api/bench without node ->
+// {nodes:[<node id string>...]}; /api/bench/history?node= -> {runs:[...], best:[bench_best
+// rows of that node], comparable, stored, requested, message_key}.
+const BENCH_RANGES=["1h","24h","7d","30d"];
+let BENCH=null, BENCH_HIST=null, BENCH_NODE="", BENCH_LISTED=false, BENCH_REQ=0;
+let BENCH_RANGE=BENCH_RANGES.includes(localStorage.getItem("cd_bench_range")||"")?localStorage.getItem("cd_bench_range"):"1h";
+const benchNodes=()=>(BENCH?.nodes||[]).filter(x=>typeof x==="string"&&x);
+function setBenchRange(r){                       // a click re-reads only the history endpoint
+  if(!BENCH_RANGES.includes(r)) return;
+  BENCH_RANGE=r; try{localStorage.setItem("cd_bench_range",r)}catch(e){}
+  BENCH_HIST=null;                               // never show the previous range under the new button
+  renderBench(); loadBenchHistory();             // no reload, no other fetch
+}
+async function loadBenchList(force){
+  if(BENCH_LISTED&&!force) return;
+  BENCH_LISTED=true;
+  try{
+    const r=await fetch("api/bench",{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    BENCH=await r.json();                        // 404/HTML from a server without B1 -> {}
+  }catch(e){BENCH={}}
+  const nodes=benchNodes();
+  if(!nodes.includes(BENCH_NODE)){BENCH_NODE=nodes[0]||"";BENCH_HIST=null;}
+  renderBench();
+  loadBenchHistory();
+}
+async function loadBenchHistory(){
+  const req=++BENCH_REQ, node=BENCH_NODE, rng=BENCH_RANGE;
+  if(!node){BENCH_HIST=null;renderBench();return;}
+  let h=null;
+  try{
+    const r=await fetch(`api/bench/history?node=${encodeURIComponent(node)}&range=${encodeURIComponent(rng)}`,{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    h=await r.json();
+  }catch(e){h=null}
+  if(req!==BENCH_REQ) return;                    // a newer node/range switch owns the page now
+  BENCH_HIST=h&&h.node===node?h:null;
+  renderBench();
+}
+// Node ids, profile names and error strings are server data: every value goes through esc()
+function renderBench(){
+  const nodes=benchNodes();
+  const bar=$("#benchBar");
+  const sig=nodes.join("|")+"#"+I18N.locale+"#"+BENCH_RANGE+"#"+BENCH_NODE;
+  if(bar.dataset.sig!==sig){                     // rebuilt only when the bar would change
+    bar.dataset.sig=sig;
+    const sel=nodes.length?`<select id="benchNode">${nodes.map(id=>`<option value="${esc(id)}"${id===BENCH_NODE?" selected":""}>${esc(id)}</option>`).join("")}</select>`:`<span class="sub">${esc(t("bench.no_data"))}</span>`;
+    // title set here, not via data-i18n-title: i18nApply() runs before this rebuild, so the new
+    // button would never get it. Disabled without a node: the export is per node.
+    bar.innerHTML=sel+`<span class="scope">${esc(t("hist.title"))}</span>`
+      +BENCH_RANGES.map(r=>`<button class="${r===BENCH_RANGE?"on":""}" data-range="${r}">${esc(t("hist.range_"+r))}</button>`).join("")
+      +`<button id="bBenchExport" title="${esc(nodes.length?t("bench.export_title"):t("bench.export_no_node"))}" style="margin-left:auto"${BENCH_NODE?"":" disabled"}>${esc(t("bench.export"))}</button>`;
+  }
+  renderBenchBest();
+  renderBenchRuns();
+}
+// Text for a message key with the params the route sends next to it
+function benchMsg(mk,h){
+  const c=x=>x?`${x.prompt_hash}/${x.max_tokens}/${x.temperature}`:"?";
+  return t(mk,{stored:c(h?.stored),requested:c(h?.requested)});
+}
+// Best values of the selected node per profile: stored results, visibly separate from live telemetry
+function renderBenchBest(){
+  const el=$("#benchBest");
+  const rows=(BENCH_HIST&&Array.isArray(BENCH_HIST.best))?BENCH_HIST.best:[];
+  const head=`<div class="sec">${esc(t("bench.bests"))} <span class="scope">${esc(t("bench.bests_note"))}</span></div>`;
+  if(!rows.length){el.innerHTML=head+`<div class="sub">${esc(t("bench.no_data"))}</div>`;return;}
+  const cols=["col_node","col_profile","best_prefill","best_decode","runs"];
+  let h=head+(BENCH_HIST.comparable===false?`<div class="sub">${esc(benchMsg("bench.not_comparable",BENCH_HIST))}</div>`:"")
+    +`<table><tr>${cols.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
+  for(const r of rows) h+=`<tr><td>${esc(r.node_id)}</td><td>${esc(r.profile)}</td>`
+    +`<td class="best">${r.best_prefill_tok_s!=null?n(r.best_prefill_tok_s,1):"–"}</td>`
+    +`<td class="best">${r.best_decode_tok_s!=null?n(r.best_decode_tok_s,1):"–"}</td>`
+    +`<td>${r.runs!=null?n(r.runs):"–"}</td></tr>`;
+  el.innerHTML=h+"</table>";
+}
+function renderBenchRuns(){
+  const el=$("#benchRuns");
+  const mk=(BENCH_HIST&&BENCH_HIST.message_key)||"bench.no_data";
+  el.innerHTML=`<div class="sec">${esc(t("hist.title"))}</div>`;
+  const rows=[...((BENCH_HIST&&BENCH_HIST.runs)||[])]
+    .sort((a,b)=>(b.ts||0)-(a.ts||0));           // newest first; missing ts keeps the given order
+  if(!rows.length){el.insertAdjacentHTML("beforeend",`<div class="sub">${esc(benchMsg(mk,BENCH_HIST))}</div>`);return;}
+  const head=["col_node","col_profile","col_ttft","col_prefill","col_decode","col_tokens","col_wall","col_status"];
+  let h=`<table><tr>${head.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
+  for(const r of rows){
+    const ok=r.ok===1||r.ok===true;
+    // B1 stores refusal reasons as i18n keys (bench.engine_busy); translate known keys with the
+    // params they can carry ({e} for bench.error/failed), show every other error text as delivered
+    const err=r.error||null, known=!!(err&&(I18N.dict[err]??I18N.fallback[err])!=null);
+    h+=`<tr><td>${esc(r.node_id??BENCH_NODE)}</td><td>${esc(r.profile??"")}</td>`
+      +`<td>${r.ttft_s!=null?n(r.ttft_s*1000,1)+" ms":"–"}</td>`
+      +`<td>${r.prefill_tok_s!=null?n(r.prefill_tok_s,1):"–"}</td>`
+      +`<td>${r.decode_tok_s!=null?n(r.decode_tok_s,1):"–"}</td>`
+      +`<td>${r.tokens!=null?n(r.tokens):"–"}</td>`
+      +`<td>${r.wall_s!=null?n(r.wall_s,2)+" s":"–"}</td>`
+      +`<td>${ok?`<b style="color:var(--ok)">${esc(t("bench.ok"))}</b>`:esc(known?t(err,{e:"",n:r.in_flight??0}):(err||t("bench.no_data")))}</td></tr>`;
+  }
+  el.insertAdjacentHTML("beforeend",h+"</table>");
+}
+// GET only: the export changes no server-side state, the server answers with a file.
+// Per node and range, the same rows the table shows; a refusal (400 + i18n key) is shown as its reason.
+async function exportBench(btn){
+  if(btn.disabled||!BENCH_NODE) return;
+  btn.disabled=true;
+  try{
+    const r=await fetch(`api/bench/export?format=csv&node=${encodeURIComponent(BENCH_NODE)}&range=${encodeURIComponent(BENCH_RANGE)}`,{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    const ct=r.headers.get("Content-Type")||"";
+    if(!r.ok||!ct.startsWith("text/csv")){
+      let why=String(r.status);
+      try{const j=await r.json();if(j.message_key)why=t(j.message_key);}catch(e){}
+      throw new Error(why);
+    }
+    const name=(r.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/)?.[1]||"cluster-dashboard-bench.csv";
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(await r.blob());
+    a.download=name;a.click();URL.revokeObjectURL(a.href);
+  }catch(e){alert(t("bench.export_failed",{err:e.message||e}))}
+  finally{btn.disabled=false;}                   // also after 401/redirect or a thrown error
+}
+// Delegation on the card (it is re-rendered), like F1: no inline handler strings
+$("#bench").addEventListener("click",e=>{
+  const rb=e.target.closest("button[data-range]");
+  if(rb) return setBenchRange(rb.dataset.range);
+  const eb=e.target.closest("#bBenchExport");
+  if(eb) exportBench(eb);
+});
+$("#bench").addEventListener("change",e=>{
+  if(e.target.id==="benchNode"){BENCH_NODE=e.target.value;BENCH_HIST=null;renderBench();loadBenchHistory();}
+});
+
 function totals(nodes){
   // count once per host (several engines on one host share the hardware)
   const hosts=new Map();
@@ -439,7 +620,7 @@ function snapshot(){
   a.download="cluster-snapshot-"+new Date().toISOString().replace(/[:.]/g,"-").slice(0,19)+".json";a.click();URL.revokeObjectURL(a.href);
 }
 function render(){ if(!LAST) return; const d=LAST; SHOWN_MINER=new Set();
-  $("#nodes").innerHTML=d.nodes.map(card).join(""); totals(d.nodes); kpis(d.nodes); compare(d.nodes); requests(d.nodes);
+  $("#nodes").innerHTML=d.nodes.map(card).join(""); totals(d.nodes); kpis(d.nodes); compare(d.nodes); requests(d.nodes); renderBench();
   applyTabs();
   $("#bIp").textContent=HIDE?t("btn.ip_show"):t("btn.ip_hide");
   $("#tun").innerHTML=d.remote&&!DEMO?`<a href="logout" style="color:var(--muted)">${t("hdr.logout")}</a>`:""; }
@@ -455,19 +636,20 @@ let TAB=QP.get("tab")||localStorage.getItem("cd_tab")||"ov";
 const tabsOn=()=>MOB.matches&&!QP.has("alle");
 function tabList(){const L=[{id:"ov",name:t("tab.overview"),c:"var(--accent)"}];
   for(const d of LAST?.nodes||[]) L.push({id:d.id,name:d.name,c:colorOf(d),busy:isBusy(d),off:!d.online});
-  L.push({id:"tab",name:t("tab.tables"),c:"var(--accent)"}); return L;}
+  L.push({id:"tab",name:t("tab.tables"),c:"var(--accent)"}); L.push({id:"bench",name:t("tab.bench"),c:"var(--accent)"}); return L;}
 function applyTabs(){
   const on=tabsOn(); document.body.classList.toggle("tabbed",on);
   const L=tabList(); if(!L.some(t=>t.id===TAB)) TAB="ov";
   document.body.classList.toggle("tab-ov",on&&TAB==="ov");
   $("#total").classList.toggle("tab-off",on&&TAB!=="ov");
   $("#wide").classList.toggle("tab-off",on&&TAB!=="tab");
+  $("#bench").classList.toggle("tab-off",on&&TAB!=="bench");
   $("#foot").classList.toggle("tab-off",on&&TAB!=="tab");
   [...$("#nodes").children].forEach((el,i)=>el.classList.toggle("tab-off",on&&(LAST?.nodes?.[i]?.id!==TAB)));
   if(!on) return;
   $("#tabs").innerHTML=L.map(t=>`<button class="${t.id===TAB?"on":""}" style="--tc:${t.c}" data-id="${esc(t.id)}"><i class="${t.off?"off":t.busy?"busy":""}"></i><span>${esc(t.name)}</span></button>`).join("");
 }
-function setTab(id){if(id===TAB)return;TAB=id;localStorage.setItem("cd_tab",id);applyTabs();scrollTo({top:0});document.body.classList.remove("hd-hide");}
+function setTab(id){if(id===TAB)return;TAB=id;localStorage.setItem("cd_tab",id);applyTabs();scrollTo({top:0});document.body.classList.remove("hd-hide");if(id==="bench")loadBenchList(true);}
 // delegated on #tabs (re-rendered buttons keep working): tab id comes from server JSON and must
 // not be interpolated into an inline JS handler, so a single quote cannot escape the string
 $("#tabs").addEventListener("click",e=>{const b=e.target.closest("button[data-id]");if(b)setTab(b.dataset.id);});
@@ -567,7 +749,7 @@ document.addEventListener("visibilitychange",()=>{if(DEMO||document.hidden||pend
 // load language, then start; the switcher changes without reloading
 function relabel(){setTheme(TH);setHead(HMIN);render();}
 $("#bLang").onclick=()=>i18nNext(relabel);
-i18nInit().then(()=>{relabel();tick();});
+i18nInit().then(()=>{relabel();tick();loadBenchList();});
 </script>
 </body>
 </html>
