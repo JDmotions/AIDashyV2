@@ -369,7 +369,7 @@
   "ins.from_rollup": "from bucket averages (window larger than raw retention)",
   "ins.insufficient_data": "not enough data ({n} of {min} samples) – no number shown",
   "ins.no_history": "No history for this node",
-  "bench.busy": "A benchmark is already running – always one run at a time",
+  "bench.busy": "A benchmark is already running on this host – a second one on the same machine is refused",
   "bench.not_idle": "Idle state of the engine could not be confirmed – run refused",
   "bench.not_comparable": "Runs use different conditions ({stored} vs {requested}) – not compared",
   "bench.error": "Run failed: {e}",

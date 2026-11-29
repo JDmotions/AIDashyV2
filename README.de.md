@@ -326,7 +326,7 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 150 Tests, nur Standardbibliothek
+python3 -m unittest discover tests      # 153 Tests, nur Standardbibliothek
 ```
 
 108 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne

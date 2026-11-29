@@ -369,7 +369,7 @@
   "ins.from_rollup": "aus Bucket-Durchschnitten (Fenster größer als Raw-Retention)",
   "ins.insufficient_data": "zu wenige Daten ({n} von {min} Samples) – keine Zahl gezeigt",
   "ins.no_history": "Keine History für diesen Node",
-  "bench.busy": "Es läuft bereits ein Benchmark – immer nur ein Lauf",
+  "bench.busy": "Ein Benchmark läuft bereits auf diesem Host – ein zweiter auf derselben Maschine wird abgelehnt",
   "bench.not_idle": "Idle-Zustand der Engine nicht bestätigt – Lauf verweigert",
   "bench.not_comparable": "Läufe nutzen unterschiedliche Bedingungen ({stored} gegen {requested}) – nicht verglichen",
   "bench.error": "Lauf fehlgeschlagen: {e}",

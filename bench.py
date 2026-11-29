@@ -231,7 +231,7 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
     return run
 
 
-def run_set(srv, profile, in_flight, max_runs=None, node_id=None):
+def run_set(srv, profile, in_flight, max_runs=None, node_id=None, timeout=None):
     """Run the fixed prompt set against one engine, one prompt after the other (sequential).
     `in_flight` is a callable the caller supplies: before every run the engine must be idle, otherwise
     the run is refused with bench.engine_busy and nothing is stored. A loaded engine measures the load,
@@ -243,7 +243,7 @@ def run_set(srv, profile, in_flight, max_runs=None, node_id=None):
     cap = int(max_runs or MAX_ROWS)
     pr = norm_profile(profile)
     if agentic_n(pr):
-        return run_agentic(srv, pr, in_flight, max_runs=cap, node_id=node_id)
+        return run_agentic(srv, pr, in_flight, max_runs=cap, node_id=node_id, timeout=timeout)
     out = {"node_id": node_id or srv.get("id"), "profile": pr, "prompt_hash": prompt_hash(pr),
            "max_tokens": int(MAX_TOKENS), "temperature": float(TEMPERATURE),
            "runs": [], "message_key": None}
@@ -271,7 +271,7 @@ def run_set(srv, profile, in_flight, max_runs=None, node_id=None):
             out["runs"].append(refused)
             out["message_key"] = "bench.engine_busy"
             return out
-        run = run_once(srv, prompt, profile=pr, node_id=out["node_id"])
+        run = run_once(srv, prompt, profile=pr, node_id=out["node_id"], timeout=timeout)
         run["prompt_index"] = i
         out["runs"].append(run)
         if run["error"]:
@@ -293,7 +293,7 @@ def _idle_refusal(srv, in_flight, node_id, pr, i):
     return refused
 
 
-def run_agentic(srv, profile, in_flight, max_runs=None, node_id=None):
+def run_agentic(srv, profile, in_flight, max_runs=None, node_id=None, timeout=None):
     """Agentic mode: per prompt of the base set one round of N concurrent requests on the one engine.
     The engine must be idle before every round (our own round is finished by then, so nothing of ours is
     in flight). Every request is stored as its own run - TTFT and decode tok/s per stream, which is what an
@@ -318,7 +318,8 @@ def run_agentic(srv, profile, in_flight, max_runs=None, node_id=None):
 
         def agent(k):
             try:
-                results[k] = run_once(srv, agentic_prompt(prompt, k, n), profile=pr, node_id=node)
+                results[k] = run_once(srv, agentic_prompt(prompt, k, n), profile=pr, node_id=node,
+                                      timeout=timeout)
             except Exception as ex:      # one failing agent must not lose the others' results
                 r = new_run(node, pr)
                 r["error"] = f"{type(ex).__name__}: {ex}"

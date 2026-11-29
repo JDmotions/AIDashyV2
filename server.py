@@ -924,7 +924,7 @@ def start_sampler():
 
 
 # ---------------------------------------------------------------- B1: benchmark (sequential, stored)
-BENCH_MAX_ROWS = 500          # rows per response, the same cap as /api/history (max_points)
+# Rows per response come from bench_cfg()["max_rows"] (config.json, clamped), applied in bench_run.
 BENCH_LOCK = threading.Lock()   # short mutex around BENCH_ACTIVE only - never held during a run
 # Active runs by node id: {node_id: {"host", "profile", "started", "runs"}}. Runs on different hosts run in
 # parallel; one run per host at a time. Per host, not per node: two engines on the same machine share
@@ -1054,6 +1054,9 @@ def bench_run(node_id, profile, max_runs=None):
     Runs are written to bench_runs and (only when the conditions match the stored series) to bench_best;
     nothing is written to samples or the rollups, so a benchmark run cannot change a health state.
     Returns (http_code, payload)."""
+    # bench.max_rows caps the whole benchmark namespace here, as the single place - not only in the response
+    # reader. Whatever the request asks for, a run never produces more rows than the config allows.
+    max_runs = min(int(max_runs or 500), bench_cfg()["max_rows"])
     if not bench_cfg()["enabled"]:
         # Disabled in config: no run, nothing measured, nothing stored. The refusal is the same shape as the
         # other bench refusals so the client shows one message key for it.
@@ -1079,7 +1082,8 @@ def bench_run(node_id, profile, max_runs=None):
             return 409, {"ok": False, "node": node_id, "profile": str(profile or ""),
                          "message_key": warn["key"], "errors": [M(warn["key"], host=warn["params"]["host"])],
                          "gate": warn}
-        res = bench.run_set(srv, profile, bench_in_flight, max_runs=max_runs)
+        # The generation timeout comes from config (bench.timeout_s); bench.TIMEOUT is only _post's fallback.
+        res = bench.run_set(srv, profile, bench_in_flight, max_runs=max_runs, timeout=bench_cfg()["timeout_s"])
         stored, refused = [], []
         for run in res["runs"]:
             if run.get("refused"):
@@ -1105,7 +1109,11 @@ def bench_run(node_id, profile, max_runs=None):
                    "not_comparable": res.get("not_comparable"),
                    "message_key": res.get("message_key"),
                    "warning_key": warn["key"] if warn else None,
-                   "warning_params": warn["params"] if warn else None}
+                   "warning_params": warn["params"] if warn else None,
+                   # Only the agentic profile carries these (N per round, aggregate tok/s per round); a
+                   # sequential result has neither, they stay None and the client tolerates their absence.
+                   "concurrency": res.get("concurrency"),
+                   "rounds": res.get("rounds")}
         if refused:
             payload["refused"] = refused
         with BENCH_LOCK:

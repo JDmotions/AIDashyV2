@@ -4,7 +4,7 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (150 tests)
+python3 -m unittest discover tests -v                      # whole suite (153 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
@@ -23,7 +23,7 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **150 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
+Expected result: **153 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
 Unexpected Success (marker outdated) must be reported. The three T1 adapter bugs that were pinned here as
 expectedFailure are fixed now — the markers were removed when the patch was applied, so they must stay green.
 

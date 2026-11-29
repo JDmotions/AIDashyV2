@@ -667,5 +667,85 @@ class AgenticTests(unittest.TestCase):
         self.assertEqual(out["message_key"], "bench.engine_busy")
 
 
+class _BenchRunStubBase(unittest.TestCase):
+    """bench_run with every outside seam stubbed: no engine, no gate, no store write. run_set records the
+    arguments it was called with and returns whatever self.result holds."""
+    node = "stub@127.0.0.1:9"
+
+    def setUp(self):
+        self.calls = []
+        self.result = None
+        self._saved = {"run_set": server.bench.run_set, "bench_resolve": server.bench_resolve,
+                       "miner_gate_state": server.miner_gate_state,
+                       "bench_gate_warning": server.bench_gate_warning, "bench_best": server.store.bench_best}
+        self._seen = dict(server.SRV_SEEN)
+        self._cfg = json.loads(json.dumps(tsm.CFG))
+        srv = {"id": self.node, "host": "127.0.0.1", "port": 9, "url": "http://127.0.0.1:9", "service": "stub"}
+        server.SRV_SEEN[self.node] = dict(srv)
+
+        def fake_run_set(srv, profile, in_flight, **kw):
+            self.calls.append({"profile": profile, **kw})
+            return dict(self.result)
+        server.bench.run_set = fake_run_set
+        server.bench_resolve = lambda node_id: dict(srv)
+        server.miner_gate_state = lambda srv: None
+        server.bench_gate_warning = lambda srv, n: None
+        server.store.bench_best = lambda *a, **k: {"rows": [], "comparable": True}
+
+    def tearDown(self):
+        server.bench.run_set = self._saved["run_set"]
+        server.bench_resolve = self._saved["bench_resolve"]
+        server.miner_gate_state = self._saved["miner_gate_state"]
+        server.bench_gate_warning = self._saved["bench_gate_warning"]
+        server.store.bench_best = self._saved["bench_best"]
+        server.SRV_SEEN.clear()
+        server.SRV_SEEN.update(self._seen)
+        tsm.CFG.clear()
+        tsm.CFG.update(self._cfg)
+
+    @staticmethod
+    def _res(profile, **extra):
+        # runs stay empty, so no store.record_run is reached
+        return {"node_id": _BenchRunStubBase.node, "profile": profile, "prompt_hash": "h", "max_tokens": 64,
+                "temperature": 0.0, "runs": [], "message_key": None, **extra}
+
+
+class BenchPayloadTests(_BenchRunStubBase):
+    """GLM crosscheck: the agentic rounds must reach the client, and the timeout comes from config."""
+
+    def test_agentic_rounds_and_concurrency_reach_the_payload(self):
+        rounds = [{"round": 0, "aggregate_tok_s": 123.4, "wall_s": 1.0}]
+        self.result = self._res("agentic-x4", concurrency=4, rounds=rounds)
+        code, payload = server.bench_run(self.node, "agentic-x4")
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["concurrency"], 4)
+        self.assertEqual(payload["rounds"], rounds)
+        self.result = self._res("long")                     # sequential: no keys are invented
+        code, payload = server.bench_run(self.node, "long")
+        self.assertEqual(code, 200)
+        self.assertIsNone(payload.get("rounds"))
+        self.assertIsNone(payload.get("concurrency"))
+
+    def test_run_set_gets_the_config_timeout(self):
+        # a value different from bench.TIMEOUT (60), otherwise the default would pass by coincidence
+        tsm.CFG["bench"] = {**(tsm.CFG.get("bench") or {}), "timeout_s": 17}
+        self.result = self._res("long")
+        server.bench_run(self.node, "long")
+        self.assertEqual(self.calls[-1]["timeout"], server.bench_cfg()["timeout_s"])
+        self.assertEqual(self.calls[-1]["timeout"], 17)
+        self.assertNotEqual(self.calls[-1]["timeout"], server.bench.TIMEOUT)
+
+
+class BenchCapTests(_BenchRunStubBase):
+    """bench.max_rows is a live cap: a request for more runs is cut to the config value."""
+
+    def test_max_rows_caps_the_requested_runs(self):
+        tsm.CFG["bench"] = {"enabled": True, "max_rows": 50, "timeout_s": 60}
+        self.result = self._res("long")
+        code, _ = server.bench_run(self.node, "long", max_runs=500)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.calls[-1]["max_runs"], 50)
+
+
 if __name__ == "__main__":
     unittest.main()

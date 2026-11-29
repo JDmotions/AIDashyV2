@@ -403,7 +403,7 @@ function card(d){
   let liveTxt = busy ? `${esc(d.phase||d.state)}${d.live_prompt[1]?` · ${t("live.prompt",{a:big(d.live_prompt[0]),b:big(d.live_prompt[1])})}`:""}${d.live_generated?` · ${t("live.generated",{n:n(d.live_generated)})}`:""}` : t("live.idle",{ago:ago(d.last_request_at)});
   const chips=[d.engine&&(/^\d/.test(d.engine)?`v${d.engine}`:d.engine),d.quant,d.kv&&`KV ${d.kv}`,d.context&&`${big(d.context)} ctx`,...(d.speculation||[]),d.vision&&"Vision",d.cuda&&`CUDA ${d.cuda}`,d.driver&&t("chip.driver",{v:d.driver})].filter(Boolean);
   let html=`<div class="card" style="--nc:${c}">
-  <div class="nh"><span class="dot ${busy?"busy":"idle"}"></span><div><h2>${esc(d.name)} <span class="on">${t("node.on",{machine:esc(d.machine||"")})}</span></h2><div class="sub">${d.role?esc(d.role)+" · ":""}${ip(d.host)}:${d.port} · up ${dur(d.uptime_s)} · ${d.latency_ms} ms</div></div><a href="${esc(d.ui)}" target="_blank">${t("node.monitor")}</a></div>
+  <div class="nh"><span class="dot ${busy?"busy":"idle"}"></span><div><h2>${esc(d.name)} <span class="on">${t("node.on",{machine:esc(d.machine||"")})}</span></h2><div class="sub">${d.role?esc(d.role)+" · ":""}${ip(d.host)}:${d.port} · up ${dur(d.uptime_s)} · ${d.latency_ms} ms</div></div>${HIDE?"":`<a href="${esc(d.ui)}" target="_blank" rel="noreferrer">${t("node.monitor")}</a>`}</div>
   ${healthBadge(LAST?.health?.nodes?.[d.id])}
   <div class="model">${esc(d.model_label||d.model)}</div>
   <div class="chips">${chips.map(x=>`<span class="chip">${esc(x)}</span>`).join("")}</div>
@@ -544,12 +544,19 @@ async function loadBenchList(force){
 // Comparison across systems (/api/bench/compare): grouped by profile, sortable, not in arrival order.
 let BENCH_CMP=null, BENCH_SORT=localStorage.getItem("cd_bench_sort")||"decode_med";
 const BENCH_SORT_ASC=new Set(["ttft_med"]);     // lower is better for TTFT
+let BENCH_CMP_REQ=0;                            // supersede guard, same as BENCH_REQ in loadBenchHistory
 async function loadBenchCompare(){
+  const req=++BENCH_CMP_REQ;
   try{
     const r=await fetch(`api/bench/compare?range=${encodeURIComponent(BENCH_RANGE)}`,{cache:"no-store"});
     if(r.status===401){location.href="login";return;}
-    BENCH_CMP=await r.json();
-  }catch(e){BENCH_CMP=null;}
+    const d=await r.json();
+    if(req!==BENCH_CMP_REQ) return;              // a newer range/list load owns the table now
+    BENCH_CMP=d;
+  }catch(e){
+    if(req!==BENCH_CMP_REQ) return;
+    BENCH_CMP=null;
+  }
   renderBenchCompare();
 }
 function renderBenchCompare(){
@@ -843,7 +850,6 @@ function tabList(){const L=[{id:"ov",name:t("tab.overview"),c:"var(--accent)"}];
 function applyTabs(){
   const on=tabsOn(); document.body.classList.toggle("tabbed",on);
   const L=tabList(); if(!L.some(t=>t.id===TAB)) TAB="ov";   // a disabled bench cannot be the active tab
-  document.body.classList.toggle("tab-ov",on&&TAB==="ov");
   document.body.classList.toggle("tab-ov",on&&TAB==="ov");
   $("#total").classList.toggle("tab-off",on&&TAB!=="ov");
   $("#wide").classList.toggle("tab-off",on&&TAB!=="tab");
