@@ -1161,19 +1161,29 @@ MINER_BUSY = set()     # hosts with a refresh/action in progress
 MINER_SHARES = {}      # host -> last accepted/total share counters, for the per-poll delta
 
 
+def _share_count(v):
+    """The share counter as an int, or None when the API sent something unusable. A string version must
+    not raise out of the poll path: the caller sits inside miner_refresh's try, and one bad counter would
+    turn the whole status into available=False - a data shape becoming an error state."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def miner_share_delta(host, shares):
     """Shares accepted since the previous status poll. None when nothing is known yet - the first poll is a
     baseline, not evidence of mining, and a counter that never moves must not be filled with 0. A restart
     resets the counters, so the delta after a restart is negative: that is reported as unknown, not as proof
     that shares were lost."""
-    cur = (shares or {}).get("accepted")
+    cur = _share_count((shares or {}).get("accepted"))
     if cur is None:
         return None
-    prev = (MINER_SHARES.get(host) or {}).get("accepted")
+    prev = _share_count((MINER_SHARES.get(host) or {}).get("accepted"))
     MINER_SHARES[host] = {"accepted": cur, "at": time.time()}
     if prev is None:
         return None
-    d = int(cur) - int(prev)
+    d = cur - prev
     return d if d >= 0 else None
 
 
@@ -1187,7 +1197,12 @@ def _miner_run(host, cfg, what):
             except Exception:
                 return 1, ""
         if what == "start":   # frozen by miner-gate? thaw first
-            subprocess.run(["pkill", "-CONT", "-x", "SRBMiner-MULTI"], capture_output=True)
+            # the same rule as the SIGSTOP check: the name comes from the config, not one hard-coded
+            # name. Without a configured name there is no thaw here - guessing a process name and
+            # sending signals to it would be the one thing this rule was built to avoid.
+            name = cfg.get("process")
+            if name:
+                subprocess.run(["pkill", "-CONT", "-x", name], capture_output=True)
         # sudo -n: sudoers entry /etc/sudoers.d/miner-dashboard; if missing, fail instead of
         # asking for a password on the desktop (as polkit would)
         r = subprocess.run(["sudo", "-n", "/usr/bin/systemctl", what, cfg["unit"]], capture_output=True, text=True,
@@ -1241,12 +1256,19 @@ def miner_refresh(host):
                 if d is not None:
                     st["shares_delta"] = d
             # process running, API not up yet (SRBMiner needs a few seconds to start)
+            # the process listing proves the process exists, not that it mines: with the API silent this
+            # is the starting state (health gives no verdict on a transition), never a running verdict
             if not p and cfg.get("process") and cfg["process"].lower() in out.lower():
-                st.update(running=True, starting=True)
+                st.update(starting=True)
             if cfg["kind"] == "systemd":
                 r = subprocess.run(["systemctl", "is-active", cfg["unit"]], capture_output=True, text=True)
                 st["service"] = r.stdout.strip()
-                st["running"] = st["running"] or st["service"] in ("active", "activating")
+                # The unit alone is weaker evidence than the miner's own answer: an active unit with a silent
+                # API means "starting", not "running" - health treats starting as a transition and gives no
+                # verdict, and the UI says starting instead of showing the running line with no data.
+                if st["service"] in ("active", "activating"):
+                    st["running"] = True
+                    st["starting"] = True
                 # miner-gate freezes the miner via SIGSTOP (unit stays 'active'): report as paused.
                 # The process name comes from the config, not from one hard-coded name: a machine running a
                 # differently named miner (here pearlminer under pearl-miner.service) was read as running even

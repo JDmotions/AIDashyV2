@@ -333,8 +333,8 @@
   "health.alert_logged": "Alert nur protokolliert, kein Hook konfiguriert ({kind} {id} -> {state})",
   "miner.stuck": "Miner {host} läuft nicht (erwartet: aktiv, Unit {unit})",
   "miner.no_shares": "Miner {host} antwortet, aber produziert nichts (keine neuen Shares, GPU leer)",
-  "miner.stale": "Miner {host}: Statusquelle schweigt seit {span_s} s \u2013 Zustand unbekannt",
-  "miner.no_answer": "Statusantwort leer \u2013 Zustand unbekannt",
+  "miner.stale": "Miner {host}: Statusquelle schweigt seit {span_s} s – Zustand unbekannt",
+  "miner.no_answer": "Statusantwort leer – Zustand unbekannt",
   "srv.alert_webhook_invalid": "alert_webhook_url muss eine http(s)-URL sein",
   "srv.alert_command_invalid": "alert_command muss eine ausführbare Datei mit absolutem Pfad sein",
   "srv.alert_debounce_invalid": "alert_debounce_s muss eine Zahl zwischen 5 und 3600 sein",
@@ -422,5 +422,7 @@
   "bench.cmp_last": "Letzter Lauf",
   "bench.cmp_grp_seq": "Normale Läufe – Profil {p}",
   "bench.cmp_grp_agentic": "Agentic ×{n} – pro Stream, nicht mit normalen Läufen vergleichbar",
-  "style.bridge": "Brücke"
+  "style.bridge": "Brücke",
+  "health.paused": "pausiert (miner-gate)",
+  "health.stale": "Zustand unbekannt"
 }

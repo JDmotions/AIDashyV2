@@ -6,7 +6,6 @@ a function. The anti-flapping memory of health.MINER_STATE is cleared in setUp s
 baseline - the first observation never alerts, which is itself asserted. No production config is read: the
 miner config here is a dict literal with RFC 5737 addresses (192.0.2.x), and nothing is executed.
 """
-import os
 import unittest
 
 import health
@@ -69,7 +68,7 @@ class MinerStateTests(unittest.TestCase):
         st = {"available": True, "running": False, "paused": True}
         self._verdict(st, T0)
         state, reason = self._verdict(st, T0 + health.MIN_SPAN)
-        self.assertEqual(state, "stuck")
+        self.assertEqual(state, "paused")          # a pause is a state, not an error
         self.assertEqual(reason[0], "miner.paused")
 
     def test_silent_status_source_is_stale_not_stuck(self):
@@ -77,7 +76,7 @@ class MinerStateTests(unittest.TestCase):
         st = {"available": False, "note_code": "miner.no_answer", "at": T0 + health.MIN_SPAN - 45}
         self._verdict(st, T0)
         state, reason = self._verdict(st, T0 + health.MIN_SPAN)
-        self.assertEqual(state, "stuck")
+        self.assertEqual(state, "stale")           # silence is unknown, not an error
         self.assertEqual(reason[0], "miner.stale")
         self.assertEqual(reason[1]["span_s"], 45)
 
@@ -115,49 +114,83 @@ class ShareDeltaTests(unittest.TestCase):
         self.assertIsNone(self.server.miner_share_delta("192.0.2.76", {}))
 
 
-class ProcessNameTests(unittest.TestCase):
-    """The SIGSTOP check must use the configured process name. The bug was a hard-coded SRBMiner-MULTI,
-    so a pause on a machine whose miner is named pearlminer was read as running."""
+class MinerRefreshTests(unittest.TestCase):
+    """The reading path itself: miner_refresh on a stubbed systemd host. The SIGSTOP check must use the
+    configured process name - the bug was a hard-coded SRBMiner-MULTI, so a pause on a machine whose miner
+    is named pearlminer was read as running. No network: _miner_run returns the API body directly, and
+    every subprocess call is answered by a fake."""
 
-    def test_configured_name_is_used_and_pause_detected(self):
+    HOST = "192.0.2.99"
+    CFG_MINER = {"kind": "systemd", "unit": "pearl-miner.service", "process": "pearlminer"}
+
+    def setUp(self):
         import server
-        calls = []
+        self.server = server
+        self.calls = []
+        self._cfg = server.CFG.get("miners")
+        self._run = server.subprocess.run
+        self._miner_run = server._miner_run
+        server.CFG["miners"] = {self.HOST: dict(self.CFG_MINER)}
+        server.MINER.pop(self.HOST, None)
+        self.server.subprocess.run = self._fake_run
 
-        class FakeRun:
-            def __init__(self, stat):
-                self.stat = stat
+    def tearDown(self):
+        self.server.CFG["miners"] = self._cfg
+        self.server.MINER.pop(self.HOST, None)
+        self.server.subprocess.run = self._run
+        self.server._miner_run = self._miner_run
 
-            def run(self, cmd, capture_output=False, text=False):
-                calls.append(cmd)
-                return type("R", (), {"stdout": self.stat, "returncode": 0})()
+    def _fake_run(self, cmd, capture_output=False, text=False, timeout=None):
+        self.calls.append(tuple(cmd))
+        return type("R", (), {"stdout": "", "stderr": "", "returncode": 0})()
 
-        fake = FakeRun("T")                      # ps reports a frozen process
-        real = server.subprocess.run
-        server.subprocess.run = fake.run
-        try:
-            st = {"available": True, "running": False}
-            cfg = {"kind": "systemd", "unit": "pearl-miner.service", "process": "pearlminer"}
-            r = server.subprocess.run(["systemctl", "is-active", cfg["unit"]], capture_output=True, text=True)
-            st["service"] = r.stdout.strip()
-            name = cfg.get("process") or ""
-            if name:
-                r = server.subprocess.run(["ps", "-o", "stat=", "-C", name], capture_output=True, text=True)
-                stat = r.stdout.strip()
-                if stat.startswith("T"):
-                    st.update(running=False, paused=True, paused_by="process:" + name)
-            self.assertTrue(st.get("paused"))
-            self.assertEqual(calls[-1][-1], "pearlminer")      # the configured name, not SRBMiner-MULTI
-        finally:
-            server.subprocess.run = real
+    def _api_body(self):
+        return '{"algorithms": [{"name": "pearlhash", "hashrate": {"1min": 100}, "shares":' \
+               ' {"accepted": 3, "total": 3, "rejected": 0}}],' \
+               ' "gpu_devices": [], "mining_time": 12, "rig_name": "r", "miner_version": "3.8.9"}' 
+
+    def test_pause_detected_with_the_configured_process_name(self):
+        import server
+        server._miner_run = lambda host, cfg, what: (0, self._api_body())
+        state = {"stat": "T"}                          # ps reports the frozen process
+
+        def run_fake(cmd, capture_output=False, text=False, timeout=None):
+            self.calls.append(tuple(cmd))
+            out = ""
+            if cmd[:2] == ["systemctl", "is-active"]:
+                out = "active"
+            elif cmd[:3] == ["ps", "-o", "stat="]:
+                self.assertEqual(cmd[-1], "pearlminer")   # the configured name, not SRBMiner-MULTI
+                out = state["stat"]
+            return type("R", (), {"stdout": out, "stderr": "", "returncode": 0})()
+
+        server.subprocess.run = run_fake
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertTrue(st["paused"])
+        self.assertEqual(st["paused_by"], "process:pearlminer")
 
     def test_no_configured_name_guesses_nothing(self):
         import server
-        st = {"available": True}
-        cfg = {"kind": "systemd", "unit": "pearl-miner.service"}
-        name = cfg.get("process") or ""
-        if name:
-            st["paused"] = False
-        self.assertIsNone(st.get("paused"))                    # unknown, not "not paused"
+        server.CFG["miners"][self.HOST] = {**self.CFG_MINER, "process": None}
+        server._miner_run = lambda host, cfg, what: (0, self._api_body())
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIsNone(st.get("paused"))             # unknown, not "not paused"
+        self.assertFalse(any(c[:1] == ("ps",) for c in self.calls))   # no ps call at all
+
+    def test_unit_active_with_silent_api_is_starting_not_running(self):
+        import server
+        server._miner_run = lambda host, cfg, what: (0, "")       # the API gives nothing
+        server.subprocess.run = lambda cmd, capture_output=False, text=False, timeout=None: \
+            type("R", (), {"stdout": "active" if cmd[:2] == ["systemctl", "is-active"] else "",
+                           "stderr": "", "returncode": 0})()
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIs(st["running"], True)
+        self.assertTrue(st["starting"])
+        self.assertEqual(st.get("note_code"), "miner.no_answer")  # the answer is still named as silent
+        self.assertEqual(st.get("shares_delta"), None)
 
 
 if __name__ == "__main__":

@@ -422,5 +422,7 @@
   "bench.cmp_last": "Last run",
   "bench.cmp_grp_seq": "Normal runs – profile {p}",
   "bench.cmp_grp_agentic": "Agentic ×{n} – per stream, not comparable with normal runs",
-  "style.bridge": "Bridge"
+  "style.bridge": "Bridge",
+  "health.paused": "paused (miner-gate)",
+  "health.stale": "state unknown"
 }

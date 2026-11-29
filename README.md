@@ -322,10 +322,10 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 169 tests, standard library only
+python3 -m unittest discover tests      # 170 tests, standard library only
 ```
 
-152 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
+169 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
 phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
 suite covers. Test runs use placeholder values in `/tmp/<package>/`, never a copy of the
 production config with keys or a password hash, and they do not restart the service.

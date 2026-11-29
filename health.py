@@ -41,9 +41,6 @@ METRICS_GAP_N = 3      # rule: engine answers but metrics are missing N samples 
 BAD_N = 2              # rule: out-of-range/non-finite metric in N samples in a row
 MIN_SPAN = 10          # minimum span of a trailing run before offline/degraded wins (anti-flapping)
 OFFLINE_N = 2          # rule: no answer in N samples in a row (plus MIN_SPAN) before "offline"
-STALE_AFTER_S = 30     # miner: the status source stopped answering for this long -> the state is not known
-MINER_SHARE_N = 3      # miner: shares do not grow over N polls while it claims to be running
-
 # Miner states are keyed by host and live in their own dict, so they cannot collide with the node
 # windows. They hold one entry per configured miner (bounded by the config size), and each entry has
 # its own minimum span before a verdict - a single poll never flips a state.
@@ -55,7 +52,7 @@ _METRIC_RANGES = {
 }
 _METRIC_KEYS = ("cpu", "gpu_util", "gpu_temp", "gpu_power", "tok_s", "prefill")
 
-SEVERITY = {"ok": 0, "degraded": 1, "stuck": 2, "offline": 3}
+SEVERITY = {"ok": 0, "degraded": 1, "stuck": 2, "offline": 3, "paused": 1, "stale": 1}
 
 
 def _num(v):
@@ -244,18 +241,20 @@ def _node_state(samples, now, level="raw", error=None):
 
 
 MINER_STATE = {}       # host -> {state, span_s, at}, the anti-flapping memory for miner rules
+_MIN_MEM_LOCK = threading.Lock()   # evaluate runs in the request path: parallel clients mutate this map
 
 
 def _miner_memory(host, state, now):
     """Trailing run for one miner. A single observation is a baseline, not an event: the first state seen
     never alerts, and a verdict needs MIN_SPAN in the same state - the same rule as the node path, so a
     flap between two polls stays silent. Bounded by the number of configured miners (one entry each)."""
-    e = MINER_STATE.get(host)
-    if not e or e["state"] != state:
-        MINER_STATE[host] = {"state": state, "span_s": 0.0, "at": now}
-        return 0.0
-    e["span_s"] = now - e["at"]
-    return e["span_s"]
+    with _MIN_MEM_LOCK:
+        e = MINER_STATE.get(host)
+        if not e or e["state"] != state:
+            MINER_STATE[host] = {"state": state, "span_s": 0.0, "at": now}
+            return 0.0
+        e["span_s"] = now - e["at"]
+        return e["span_s"]
 
 
 def _miner_state(host, st, mcfg, now=None):
@@ -273,11 +272,11 @@ def _miner_state(host, st, mcfg, now=None):
         return None, None                                    # never polled yet -> no verdict
     now = now or time.time()
 
-    def out(key, params):
-        span = _miner_memory(host, key, now)
+    def out(state, key, params):
+        span = _miner_memory(host, state, now)
         if span < MIN_SPAN:
             return None, None                                # first observation is a baseline
-        return "stuck", (key, params)
+        return state, (key, params)
 
     if st.get("pending") or st.get("starting"):
         return None, None                                    # transition in progress, no verdict
@@ -288,14 +287,17 @@ def _miner_state(host, st, mcfg, now=None):
     # The status source stopped answering: the state is not known, and that must be said instead of a
     # bare "not running", because a connection error and an idle miner look identical otherwise.
     if st.get("available") is not True:
-        return out("miner.stale", {"host": host_name, "unit": unit,
-                                   "span_s": int(round(now - st.get("at", now)))})
+        # an unknown source is its own state (severity 1), not "stuck": silence is not an error
+        return out("stale", "miner.stale", {"host": host_name, "unit": unit,
+                                            "span_s": int(round(now - st.get("at", now)))})
 
     # Gate pause is only reported when the process state was actually read for THIS miner. The old check
     # hard-coded one process name, so a pause on a machine with a differently named miner was read as
     # running; server.py now passes the state from the configured process name and says whether it was read.
     if st.get("paused") is True:
-        return out("miner.paused", {"host": host_name, "unit": unit})
+        # a gate pause is a state, not an error: its own state at severity 1, no alert (alerts fire on
+        # transitions into stuck/offline only)
+        return out("paused", "miner.paused", {"host": host_name, "unit": unit})
 
     # gpu_util comes from the miner's own status answer (asic power / fan readings), not from the node
     # sample: a miner that answers with work on the GPU is mining even when no share landed yet.
@@ -305,11 +307,11 @@ def _miner_state(host, st, mcfg, now=None):
     if st.get("running") and not mining:
         # Answers, but no share growth and no GPU work: either the process is frozen by the gate while its
         # API stays up, or it stopped producing. Reported as stuck because an enabled miner is expected to mine.
-        return out("miner.no_shares", {"host": host_name, "unit": unit})
+        return out("stuck", "miner.no_shares", {"host": host_name, "unit": unit})
     if st.get("running"):
         return "ok", ("health.ok", {})
     # service says not active and nothing mines: the miner is off while it is expected to run
-    return out("miner.stuck", {"host": host_name, "unit": unit})
+    return out("stuck", "miner.stuck", {"host": host_name, "unit": unit})
 
 
 def evaluate(snapshot, cfg=None, now=None):
