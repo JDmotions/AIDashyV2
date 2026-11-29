@@ -377,8 +377,12 @@ function minerBox(host){
   const m=LAST?.miners?.[host]; if(!m||SHOWN_MINER.has(host)) return ""; SHOWN_MINER.add(host);
   const mb=minerBadge(host);
   const pend=m.pending, on=pend?pend==="start":!!m.running;
+  // running is not a single flag any more: it can be null when the status answer was empty, so the reason
+  // key from health names the state instead of a bare "off". The params can carry server-provided text, so
+  // the whole string goes through esc() like the health badge does.
+  const why=(LAST?.health?.miners?.[host]||{}).reason;
   const info=!m.available?esc(m.note_code?t(m.note_code):m.note||t("miner.na")):pend?(pend==="start"?t("miner.starting"):t("miner.stopping")):m.running?
-    `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:m.paused?t("miner.paused"):t("miner.off");
+    `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:why&&why.key?esc(t(why.key,why.params||{})):m.paused?t("miner.paused"):t("miner.off");
   return `<div class="miner">${mb}<span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
 }
 async function minerToggle(host,action,btn){

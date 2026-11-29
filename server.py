@@ -1158,6 +1158,23 @@ SHOT_LOCK = threading.Lock()   # only one headless Chrome at a time
 MINER = {}             # host -> status
 MINER_LOCK = threading.Lock()
 MINER_BUSY = set()     # hosts with a refresh/action in progress
+MINER_SHARES = {}      # host -> last accepted/total share counters, for the per-poll delta
+
+
+def miner_share_delta(host, shares):
+    """Shares accepted since the previous status poll. None when nothing is known yet - the first poll is a
+    baseline, not evidence of mining, and a counter that never moves must not be filled with 0. A restart
+    resets the counters, so the delta after a restart is negative: that is reported as unknown, not as proof
+    that shares were lost."""
+    cur = (shares or {}).get("accepted")
+    if cur is None:
+        return None
+    prev = (MINER_SHARES.get(host) or {}).get("accepted")
+    MINER_SHARES[host] = {"accepted": cur, "at": time.time()}
+    if prev is None:
+        return None
+    d = int(cur) - int(prev)
+    return d if d >= 0 else None
 
 
 def _miner_run(host, cfg, what):
@@ -1213,6 +1230,16 @@ def miner_refresh(host):
             rc, out = _miner_run(host, cfg, "status")
             p = _miner_parse(out)
             st = {"available": True, **(p or {"running": False})}
+            # An empty answer is not a miner state: rc=0 with no body comes from the API path returning ""
+            # when the request fails, so "available" here would only mean "the call did not throw". A JSON
+            # body that contains no algorithm block is also not proof of mining - both keep running unset.
+            if not out.strip() or not p:
+                st["running"] = None
+                st["note_code"] = "miner.no_answer"
+            else:
+                d = miner_share_delta(host, p.get("shares"))
+                if d is not None:
+                    st["shares_delta"] = d
             # process running, API not up yet (SRBMiner needs a few seconds to start)
             if not p and cfg.get("process") and cfg["process"].lower() in out.lower():
                 st.update(running=True, starting=True)
@@ -1220,10 +1247,19 @@ def miner_refresh(host):
                 r = subprocess.run(["systemctl", "is-active", cfg["unit"]], capture_output=True, text=True)
                 st["service"] = r.stdout.strip()
                 st["running"] = st["running"] or st["service"] in ("active", "activating")
-                # miner-gate freezes the miner via SIGSTOP (unit stays 'active'): report as paused
-                r = subprocess.run(["ps", "-o", "stat=", "-C", "SRBMiner-MULTI"], capture_output=True, text=True)
-                if r.stdout.strip().startswith("T"):
-                    st.update(running=False, paused=True)
+                # miner-gate freezes the miner via SIGSTOP (unit stays 'active'): report as paused.
+                # The process name comes from the config, not from one hard-coded name: a machine running a
+                # differently named miner (here pearlminer under pearl-miner.service) was read as running even
+                # while frozen, because ps -C only matched SRBMiner-MULTI. When no name is configured nothing
+                # is guessed: paused stays None and the reader says the process state is unknown.
+                name = cfg.get("process") or ""
+                if name:
+                    r = subprocess.run(["ps", "-o", "stat=", "-C", name], capture_output=True, text=True)
+                    stat = r.stdout.strip()
+                    if stat.startswith("T"):
+                        st.update(running=False, paused=True, paused_by="process:" + name)
+                    elif stat:
+                        st["process_state"] = stat.split()[0]
         except Exception as ex:
             log_error(f"miner {host}: {type(ex).__name__}: {ex}")
             st = {"available": False, "note": f"{type(ex).__name__}: {ex}"}
