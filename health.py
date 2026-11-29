@@ -39,6 +39,7 @@ WINDOW_S = 120         # trailing window that decides the state. Must be > STUCK
 STUCK_AFTER_S = 60     # rule: rate zero while a request is in flight for more than this
 METRICS_GAP_N = 3      # rule: engine answers but metrics are missing N samples in a row
 BAD_N = 2              # rule: out-of-range/non-finite metric in N samples in a row
+SHARE_GRACE_S = 300    # miner: no share growth for at least this long (or 4x avg find time) before "no shares"
 MIN_SPAN = 10          # minimum span of a trailing run before offline/degraded wins (anti-flapping)
 OFFLINE_N = 2          # rule: no answer in N samples in a row (plus MIN_SPAN) before "offline"
 # Miner states are keyed by host and live in their own dict, so they cannot collide with the node
@@ -303,7 +304,15 @@ def _miner_state(host, st, mcfg, now=None):
     # sample: a miner that answers with work on the GPU is mining even when no share landed yet.
     gpus = st.get("gpus") or []
     util = max((_num(g.get("util")) or 0 for g in gpus if g.get("util") is not None), default=None)
-    mining = bool(st.get("shares_delta")) or (util and util > 0)
+    # A poll without a new share is the normal case: shares land every 20-100 s, the status is polled every 8 s.
+    # So "no share growth" only counts after a grace window: max(SHARE_GRACE_S, 4 x the pool's avg find time).
+    # SRBMiner reports no GPU utilisation, so share age is the evidence; util is used where a miner sends it.
+    avg = _num((st.get("shares") or {}).get("avg_find_time"))
+    grace = max(SHARE_GRACE_S, 4 * avg) if avg else SHARE_GRACE_S
+    age = _num(st.get("share_age_s"))
+    mining = bool((util and util > 0) or st.get("shares_delta") or (age is not None and age < grace))
+    if st.get("running") and not mining and age is None:
+        return None, None                                    # no share evidence yet: no verdict, nothing guessed
     if st.get("running") and not mining:
         # Answers, but no share growth and no GPU work: either the process is frozen by the gate while its
         # API stays up, or it stopped producing. Reported as stuck because an enabled miner is expected to mine.

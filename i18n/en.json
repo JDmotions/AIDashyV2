@@ -332,7 +332,7 @@
   "health.alert_failed": "Alert delivery failed ({kind} {id} -> {state})",
   "health.alert_logged": "Alert logged, no hook configured ({kind} {id} -> {state})",
   "miner.stuck": "Miner {host} not running (expected: active, unit {unit})",
-  "miner.no_shares": "Miner {host} answers but produces nothing (no new shares, GPU idle)",
+  "miner.no_shares": "Miner {host} answers but has found no share for a long time",
   "miner.stale": "Miner {host}: status source silent for {span_s} s - state unknown",
   "miner.no_answer": "Status answer empty - state unknown",
   "srv.alert_webhook_invalid": "alert_webhook_url must be an http(s) URL",
@@ -439,9 +439,14 @@
   "srv.wallet_pool_invalid": "Pool API must be an https URL",
   "srv.wallet_coin_invalid": "CoinGecko id: lower-case letters, digits and - only",
   "cfg.wallet": "Wallet",
-  "cfg.wallet_hint": "Your miner address: the dashboard shows the balance on the pool and its current value (EUR in German, USD in English). The address goes to the pool only; the price comes from CoinGecko by coin id. Refreshed every 5 minutes.",
+  "cfg.wallet_hint": "Your miner address: the dashboard shows the coins in your wallet (from a block explorer, default pearlchain.live) plus what the pool still owes, and the current value (EUR in German, USD in English). The address goes to the pool and the explorer only; the price comes from CoinGecko by coin id. Refreshed every 5 minutes.",
   "cfg.wallet_enabled": "Show wallet balance",
   "cfg.wallet_address": "Miner address",
   "cfg.wallet_pool": "Pool API",
-  "cfg.wallet_coin": "CoinGecko coin id"
+  "cfg.wallet_coin": "CoinGecko coin id",
+  "wallet.chain": "In the wallet (chain): {coins} {sym} ≈ {fiat}",
+  "wallet.pool_open": "Still on the pool: {coins} {sym} ≈ {fiat}",
+  "wallet.chain_failed": "Chain explorer not reachable - total not shown",
+  "srv.wallet_chain_invalid": "Chain explorer API must be an https URL (or empty)",
+  "cfg.wallet_chain": "Chain explorer API (empty = off)"
 }

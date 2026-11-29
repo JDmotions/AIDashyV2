@@ -332,7 +332,7 @@
   "health.alert_failed": "Alert-Versand fehlgeschlagen ({kind} {id} -> {state})",
   "health.alert_logged": "Alert nur protokolliert, kein Hook konfiguriert ({kind} {id} -> {state})",
   "miner.stuck": "Miner {host} läuft nicht (erwartet: aktiv, Unit {unit})",
-  "miner.no_shares": "Miner {host} antwortet, aber produziert nichts (keine neuen Shares, GPU leer)",
+  "miner.no_shares": "Miner {host} antwortet, hat aber lange keinen Share gefunden",
   "miner.stale": "Miner {host}: Statusquelle schweigt seit {span_s} s – Zustand unbekannt",
   "miner.no_answer": "Statusantwort leer – Zustand unbekannt",
   "srv.alert_webhook_invalid": "alert_webhook_url muss eine http(s)-URL sein",
@@ -439,9 +439,14 @@
   "srv.wallet_pool_invalid": "Pool-API muss eine https-URL sein",
   "srv.wallet_coin_invalid": "CoinGecko-ID: nur Kleinbuchstaben, Ziffern und -",
   "cfg.wallet": "Wallet",
-  "cfg.wallet_hint": "Deine Miner-Adresse: Das Dashboard zeigt den Kontostand auf dem Pool und seinen aktuellen Wert (Deutsch in EUR, Englisch in USD). Die Adresse geht nur an den Pool; der Kurs kommt von CoinGecko über die Coin-ID. Aktualisierung alle 5 Minuten.",
+  "cfg.wallet_hint": "Deine Miner-Adresse: Das Dashboard zeigt die Coins in deiner Wallet (aus einem Block-Explorer, voreingestellt pearlchain.live) plus das, was der Pool noch schuldet, und den aktuellen Wert (Deutsch in EUR, Englisch in USD). Die Adresse geht nur an den Pool und den Explorer; der Kurs kommt von CoinGecko über die Coin-ID. Aktualisierung alle 5 Minuten.",
   "cfg.wallet_enabled": "Wallet-Kontostand anzeigen",
   "cfg.wallet_address": "Miner-Adresse",
   "cfg.wallet_pool": "Pool-API",
-  "cfg.wallet_coin": "CoinGecko-Coin-ID"
+  "cfg.wallet_coin": "CoinGecko-Coin-ID",
+  "wallet.chain": "In der Wallet (Chain): {coins} {sym} ≈ {fiat}",
+  "wallet.pool_open": "Noch beim Pool: {coins} {sym} ≈ {fiat}",
+  "wallet.chain_failed": "Chain-Explorer nicht erreichbar – Gesamtwert nicht angezeigt",
+  "srv.wallet_chain_invalid": "Chain-Explorer-API muss eine https-URL sein (oder leer)",
+  "cfg.wallet_chain": "Chain-Explorer-API (leer = aus)"
 }

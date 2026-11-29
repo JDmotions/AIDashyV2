@@ -209,12 +209,16 @@ SSH-Schlüssel (`keys/`) sind in keinem Export enthalten und müssen separat kop
 ## Wallet-Kontostand (optional)
 
 Auf der Config-Seite kannst du unter **Wallet** deine Miner-Adresse eintragen. Das Dashboard zeigt dann ein Feld
-mit dem Kontostand, der noch auf dem Pool liegt, und seinem aktuellen Wert: in EUR bei deutscher Oberfläche, in USD
-bei englischer. Der Tooltip zeigt, was bisher ausgezahlt wurde, den Kurs und wie alt die Pool-Daten sind.
-Voreingestellt sind HeroMiners (`https://pearl.herominers.com/api`, Endpunkte `stats` und `stats_address`) und die
-CoinGecko-Coin-ID `pearl-2`; beides lässt sich für einen anderen Pool oder Coin ändern.
+mit der Summe deiner Coins und ihrem aktuellen Wert: in EUR bei deutscher Oberfläche, in USD bei englischer. Die
+Summe ist der Wallet-Bestand auf der Chain (aus einem Block-Explorer) plus das, was der Pool noch schuldet; der
+Tooltip schlüsselt sie auf und zeigt, was bisher ausgezahlt wurde, den Kurs und wie alt die Daten sind.
+Voreingestellt sind HeroMiners (`https://pearl.herominers.com/api`, Endpunkte `stats` und `stats_address`), die
+Explorer-API von pearlchain.live (`https://pearlchain.live/api/explorer`, Bestand in Basiseinheiten zu 1e8, gegen den
+offiziellen Explorer geprüft) und die CoinGecko-Coin-ID `pearl-2`; alle drei lassen sich ändern, eine leere
+Explorer-API schaltet die Chain-Quelle ab.
 
-- Die Adresse geht nur an den Pool. CoinGecko bekommt die Coin-ID, sonst nichts.
+- Die Adresse geht nur an den Pool und den Explorer. CoinGecko bekommt die Coin-ID, sonst nichts.
+- Fehlt ein Teil der Summe, wird keine Summe angezeigt (eine kleinere Summe darf nicht vollständig aussehen).
 - Beide Quellen werden im Hintergrund alle 5 Minuten abgefragt; eine langsame Quelle verzögert die Seite nie.
 - Antwortet eine Quelle nicht, steht „–“ mit dem Grund da, nie ein geschätzter Wert. Der letzte gute Wert bleibt
   mit seinem eigenen Zeitstempel erhalten.
@@ -341,10 +345,10 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 187 Tests, nur Standardbibliothek
+python3 -m unittest discover tests      # 195 Tests, nur Standardbibliothek
 ```
 
-186 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
+194 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
 Rate zeigt Phase prefill, was ein per-Adapter-Flag braucht). `tests/README.md` listet die offenen Punkte und
 was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/<paket>/`, nie eine Kopie der
 Produktionsconfig mit Keys oder Passwort-Hash, und starten den Dienst nicht neu.

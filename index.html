@@ -820,9 +820,12 @@ function walletKpi(){
   const sym=esc(w.symbol||"");
   const why=(w.errors||[]).map(k=>t(k)).join(" · ");
   if(w.pending) return ["…",t("kpi.wallet",{coins:"–",sym}),t("wallet.pending")];
-  const coins=w.balance;
-  const fiat=coins!=null&&price!=null?(coins*price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase()}):"–";
+  const coins=w.total;                          // wallet on the chain + still on the pool; null if a part is missing
+  const money=v=>v!=null&&price!=null?(v*price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase()}):"–";
+  const fiat=money(coins);
   const ti=[HIDE?"":w.address_mask,
+    w.chain_enabled?t("wallet.chain",{coins:n(w.chain,4),sym,fiat:money(w.chain)}):"",
+    w.balance!=null?t("wallet.pool_open",{coins:n(w.balance,4),sym,fiat:money(w.balance)}):"",
     w.paid!=null?t("wallet.paid",{coins:n(w.paid,2),sym}):"",
     price!=null?t("wallet.price",{price:Number(price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase(),maximumFractionDigits:4})}):"",
     w.pool_at?t("wallet.updated",{time:new Date(w.pool_at*1000).toLocaleTimeString(I18N.locale)}):"", why].filter(Boolean).join("\n");

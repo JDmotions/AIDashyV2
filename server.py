@@ -1188,12 +1188,23 @@ def miner_share_delta(host, shares):
     cur = _share_count((shares or {}).get("accepted"))
     if cur is None:
         return None
-    prev = _share_count((MINER_SHARES.get(host) or {}).get("accepted"))
-    MINER_SHARES[host] = {"accepted": cur, "at": time.time()}
+    now = time.time()
+    old = MINER_SHARES.get(host) or {}
+    prev = _share_count(old.get("accepted"))
+    d = None if prev is None else cur - prev
+    # grew_at: the last poll where the counter went up; the first poll and a restart (counter fell) start a new
+    # baseline at "now", so the age measures how long the miner has gone without a share since we know it
+    grew_at = now if (prev is None or d is None or d != 0) else old.get("grew_at", now)
+    MINER_SHARES[host] = {"accepted": cur, "at": now, "grew_at": grew_at}
     if prev is None:
         return None
-    d = cur - prev
     return d if d >= 0 else None
+
+
+def miner_share_age(host):
+    """Seconds since the share counter last grew (or since the baseline). None when nothing is known."""
+    e = MINER_SHARES.get(host)
+    return None if not e or e.get("grew_at") is None else max(0.0, time.time() - e["grew_at"])
 
 
 def _miner_run(host, cfg, what):
@@ -1264,6 +1275,9 @@ def miner_refresh(host):
                 d = miner_share_delta(host, p.get("shares"))
                 if d is not None:
                     st["shares_delta"] = d
+                age = miner_share_age(host)
+                if age is not None:
+                    st["share_age_s"] = round(age, 1)
             # process running, API not up yet (SRBMiner needs a few seconds to start)
             # the process listing proves the process exists, not that it mines: with the API silent this
             # is the starting state (health gives no verdict on a transition), never a running verdict

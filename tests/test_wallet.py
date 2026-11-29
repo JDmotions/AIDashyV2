@@ -16,15 +16,21 @@ wallet = ilu.module_from_spec(_spec)
 _spec.loader.exec_module(wallet)
 
 ADDR = "PLACEHOLDERaddress0123456789"
-CFG = {"enabled": True, "address": ADDR, "pool_api": "https://pool.example/api", "coingecko_id": "pearl-2"}
+CFG = {"enabled": True, "address": ADDR, "pool_api": "https://pool.example/api",
+       "chain_api": "https://chain.example/api/explorer", "coingecko_id": "pearl-2"}
+CHAIN = {"address": ADDR, "balance": 50227426, "txCount": 1}
 STATS = {"config": {"coinUnits": 100000000, "symbol": "PEARL"}}
 ADDR_STATS = {"stats": {"balance": "1234500000", "paid": 250000000}}
 PRICE = {"pearl-2": {"eur": 1.49, "usd": 1.63, "last_updated_at": 1795956408}}
 
 
-def fake_get(calls, stats=STATS, addr=ADDR_STATS, price=PRICE, fail=()):
+def fake_get(calls, stats=STATS, addr=ADDR_STATS, price=PRICE, chain=CHAIN, fail=()):
     def get(url):
         calls.append(url)
+        if "chain.example" in url:
+            if "chain" in fail:
+                raise OSError("down")
+            return chain
         if "coingecko" in url:
             if "price" in fail:
                 raise OSError("down")
@@ -84,7 +90,7 @@ class FetchTests(unittest.TestCase):
         out = wallet.fetch(CFG, get=fake_get(calls))
         self.assertEqual(out["errors"], [])
         self.assertAlmostEqual(out["balance"] * out["eur"], 12.345 * 1.49)
-        self.assertTrue(all("pool.example" in u for u in calls if ADDR in u))
+        self.assertTrue(all("pool.example" in u or "chain.example" in u for u in calls if ADDR in u))
         self.assertFalse(any(ADDR in u for u in calls if "coingecko" in u))
 
     def test_each_source_fails_on_its_own(self):
@@ -105,6 +111,26 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(merged["eur"], 1.49)
         self.assertEqual(merged["pool_at"], good["pool_at"])       # the age of the kept value, not "now"
         self.assertEqual(merged["errors"], ["wallet.pool_failed", "wallet.price_failed"])
+
+
+class ChainTests(unittest.TestCase):
+    def test_chain_balance_in_coins(self):
+        chain, err = wallet.parse_chain(CHAIN, ADDR)
+        self.assertIsNone(err)
+        self.assertAlmostEqual(chain["chain"], 0.50227426)   # same value as the official explorer shows
+
+    def test_answer_for_another_address_is_not_taken(self):
+        self.assertEqual(wallet.parse_chain({**CHAIN, "address": "prl1other"}, ADDR), (None, "wallet.chain_failed"))
+
+    def test_empty_chain_api_is_a_valid_choice(self):
+        cfg, errs = wallet.validate({"enabled": True, "address": ADDR, "chain_api": ""})
+        self.assertEqual((cfg["chain_api"], errs), ("", []))
+        calls = []
+        wallet.fetch(cfg, get=fake_get(calls))
+        self.assertFalse(any("chain" in u for u in calls))
+
+    def test_http_chain_api_is_rejected(self):
+        self.assertIn("srv.wallet_chain_invalid", wallet.validate({"address": ADDR, "chain_api": "http://x"})[1])
 
 
 class StatusTests(unittest.TestCase):
@@ -131,8 +157,21 @@ class StatusTests(unittest.TestCase):
         out = wallet.status(CFG)
         self.assertFalse(out["pending"])
         self.assertAlmostEqual(out["balance"], 12.345)
+        self.assertAlmostEqual(out["total"], 12.345 + 0.50227426)
         self.assertNotIn(ADDR, repr(out))
         self.assertEqual(out["address_mask"], wallet.mask(ADDR))
+
+    def test_missing_chain_part_gives_no_total(self):
+        wallet.fetch = lambda cfg, get=None: self._fetch(cfg, get=fake_get([], fail=("chain",)))
+        wallet.status(CFG)
+        for _ in range(100):
+            if not wallet._STATE["busy"]:
+                break
+            time.sleep(0.01)
+        out = wallet.status(CFG)
+        self.assertAlmostEqual(out["balance"], 12.345)
+        self.assertIsNone(out["total"])                     # a smaller sum must not look complete
+        self.assertIn("wallet.chain_failed", out["errors"])
 
 
 class ServerSeamTests(unittest.TestCase):

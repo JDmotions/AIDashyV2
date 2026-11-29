@@ -4,13 +4,17 @@ Two public sources, both read-only and without login:
 - the pool's address endpoint (default: HeroMiners, `<pool_api>/stats_address?address=...`) for the balance
   that is still on the pool and what it has paid out so far, plus `<pool_api>/stats` for the coin's unit
   (`config.coinUnits`) and symbol;
+- a block explorer for the coins in the wallet itself, on the chain (default: pearlchain.live,
+  `<chain_api>/address/<address>`, balance in base units of 1e8 - checked against the official explorer, which
+  shows the same value for the same address). The pool only knows what it still owes and what it paid out; what
+  the wallet holds now is on the chain. An empty chain_api switches this source off;
 - CoinGecko `simple/price` for the current EUR and USD price of the coin (`coingecko_id`).
 
 Rules this module keeps:
 - Nothing is guessed and nothing is filled with 0. A source that does not answer leaves its fields None and
   names the reason as an i18n key; the last good value is kept with its own timestamp, so the reader can see
   how old it is.
-- Only the pool ever receives the address. CoinGecko gets the coin id, nothing else.
+- The address goes to the pool and to the chain explorer, nowhere else. CoinGecko gets the coin id only.
 - Fetches run in a background thread with a cache window (CACHE_S); the request path only reads the cache, so a
   slow pool or price API can never delay /api/all.
 - The address itself is never part of the status payload: the dashboard shows the masked form only.
@@ -25,7 +29,8 @@ import urllib.parse
 import urllib.request
 
 DEFAULTS = {"enabled": False, "address": "", "pool_api": "https://pearl.herominers.com/api",
-            "coingecko_id": "pearl-2"}
+            "chain_api": "https://pearlchain.live/api/explorer", "coingecko_id": "pearl-2"}
+CHAIN_UNITS = 1e8      # explorer balances are in base units; 50227426 = 0.50227426 PEARL on the official explorer
 CACHE_S = 300          # one fetch per source every 5 minutes is enough for a balance and a price
 TIMEOUT_S = 8
 UA = "cluster-dashboard"                          # generic client name, no contact details
@@ -52,6 +57,12 @@ def validate(block):
     if u.scheme != "https" or not u.netloc:
         errs.append("srv.wallet_pool_invalid")
     out["pool_api"] = api
+    chain = str(block.get("chain_api", DEFAULTS["chain_api"]) or "").strip().rstrip("/")
+    if chain:
+        cu = urllib.parse.urlparse(chain)
+        if cu.scheme != "https" or not cu.netloc:
+            errs.append("srv.wallet_chain_invalid")
+    out["chain_api"] = chain                       # empty = no chain source, a valid choice
     cid = str(block.get("coingecko_id") or DEFAULTS["coingecko_id"]).strip().lower()
     if not COIN_ID_RE.match(cid):
         errs.append("srv.wallet_coin_invalid")
@@ -105,6 +116,19 @@ def parse_pool(stats, addr_stats):
             "symbol": str(cfg.get("symbol") or "")[:12] or None}, None
 
 
+def parse_chain(answer, address):
+    """Coins in the wallet on the chain. Returns (dict, error_key). The answer must be about this address:
+    an explorer that redirects or answers for another one is not taken."""
+    if not isinstance(answer, dict) or answer.get("error"):
+        return None, "wallet.chain_failed"
+    if str(answer.get("address") or "") != address:
+        return None, "wallet.chain_failed"
+    bal = _num(answer.get("balance"))
+    if bal is None:
+        return None, "wallet.chain_failed"
+    return {"chain": bal / CHAIN_UNITS, "chain_tx": _num(answer.get("txCount"))}, None
+
+
 def parse_price(answer, coin_id):
     """EUR and USD price from CoinGecko simple/price. Returns (dict, error_key)."""
     row = (answer or {}).get(coin_id) if isinstance(answer, dict) else None
@@ -119,7 +143,7 @@ def parse_price(answer, coin_id):
 def fetch(cfg, get=_get_json):
     """One fetch of both sources. Each source fails on its own: a dead price API keeps the balance."""
     out = {"at": time.time(), "balance": None, "paid": None, "symbol": None, "eur": None, "usd": None,
-           "price_at": None, "errors": []}
+           "price_at": None, "chain": None, "chain_tx": None, "errors": []}
     try:
         stats = get(f'{cfg["pool_api"]}/stats')
         addr = get(f'{cfg["pool_api"]}/stats_address?' + urllib.parse.urlencode(
@@ -132,6 +156,18 @@ def fetch(cfg, get=_get_json):
     except Exception as ex:
         out["errors"].append("wallet.pool_failed")
         out["pool_note"] = f"{type(ex).__name__}"[:60]
+    if cfg.get("chain_api"):
+        try:
+            ans = get(f'{cfg["chain_api"]}/address/' + urllib.parse.quote(cfg["address"], safe="")
+                      + "?page=0&pageSize=1")
+            chain, err = parse_chain(ans, cfg["address"])
+            if chain:
+                out.update(chain)
+            if err:
+                out["errors"].append(err)
+        except Exception as ex:
+            out["errors"].append("wallet.chain_failed")
+            out["chain_note"] = f"{type(ex).__name__}"[:60]
     try:
         q = urllib.parse.urlencode({"ids": cfg["coingecko_id"], "vs_currencies": "eur,usd",
                                     "include_last_updated_at": "true"})
@@ -151,6 +187,7 @@ def _merge(prev, new):
     if not prev:
         new = dict(new)
         new["pool_at"] = new["at"] if new.get("balance") is not None or new.get("paid") is not None else None
+        new["chain_at"] = new["at"] if new.get("chain") is not None else None
         return new
     merged = dict(new)
     if new.get("balance") is None and new.get("paid") is None and prev.get("balance") is not None:
@@ -159,6 +196,11 @@ def _merge(prev, new):
         merged["pool_at"] = prev.get("pool_at", prev.get("at"))
     else:
         merged["pool_at"] = new["at"]
+    if new.get("chain") is None and prev.get("chain") is not None:
+        merged["chain"], merged["chain_tx"] = prev.get("chain"), prev.get("chain_tx")
+        merged["chain_at"] = prev.get("chain_at", prev.get("at"))
+    elif new.get("chain") is not None:
+        merged["chain_at"] = new["at"]
     if new.get("eur") is None and new.get("usd") is None and prev.get("eur") is not None:
         for k in ("eur", "usd", "price_at"):
             merged[k] = prev.get(k)
@@ -186,7 +228,7 @@ def status(cfg, log=None, now=None):
     if errs:
         return {"enabled": True, "errors": errs}
     now = now or time.time()
-    key = (cfg["address"], cfg["pool_api"], cfg["coingecko_id"])
+    key = (cfg["address"], cfg["pool_api"], cfg["chain_api"], cfg["coingecko_id"])
     with _LOCK:
         stale = _STATE["key"] != key or now - _STATE["at"] > CACHE_S
         if stale and not _STATE["busy"]:
@@ -196,5 +238,10 @@ def status(cfg, log=None, now=None):
     out = {"enabled": True, "address_mask": mask(cfg["address"]), "pending": data is None}
     if data:
         out.update({k: data.get(k) for k in ("balance", "paid", "symbol", "eur", "usd", "price_at", "at",
-                                              "pool_at", "errors")})
+                                              "pool_at", "chain", "chain_tx", "chain_at", "errors")})
+        # total = coins in the wallet + coins the pool still owes. Only summed when the chain source is
+        # configured and answered: a missing part must not make a smaller total look complete.
+        parts = [data.get("balance"), data.get("chain")] if cfg["chain_api"] else [data.get("balance")]
+        out["total"] = sum(parts) if all(v is not None for v in parts) else None
+        out["chain_enabled"] = bool(cfg["chain_api"])
     return out

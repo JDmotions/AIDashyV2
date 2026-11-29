@@ -98,6 +98,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
     <table><tbody>
       <tr><td data-i18n="cfg.wallet_address"></td><td><input id="walletAddr" spellcheck="false" autocomplete="off" style="width:100%"></td></tr>
       <tr><td data-i18n="cfg.wallet_pool"></td><td><input id="walletPool" spellcheck="false" style="width:100%"></td></tr>
+      <tr><td data-i18n="cfg.wallet_chain"></td><td><input id="walletChain" spellcheck="false" style="width:100%"></td></tr>
       <tr><td data-i18n="cfg.wallet_coin"></td><td><input id="walletCoin" spellcheck="false"></td></tr>
     </tbody></table>
   </section>
@@ -177,6 +178,7 @@ function fill(c){CFG=c;
   $("#walletAddr").value=w.address||"";
   $("#walletPool").value=w.pool_api||"https://pearl.herominers.com/api";
   $("#walletCoin").value=w.coingecko_id||"pearl-2";
+  $("#walletChain").value=w.chain_api??"https://pearlchain.live/api/explorer";
 }
 function gather(){
   const val=(tr,k)=>tr.querySelector(`[data-k=${k}]`).value.trim();
@@ -192,7 +194,7 @@ function gather(){
     timeout_s:+$("#timeout_s").value, port:+$("#port").value, host:$("#host").value.trim(), rev:CFG?.rev,
     bench:{enabled:$("#benchOn").checked},
     wallet:{enabled:$("#walletOn").checked,address:$("#walletAddr").value.trim(),
-            pool_api:$("#walletPool").value.trim(),coingecko_id:$("#walletCoin").value.trim()}};
+            pool_api:$("#walletPool").value.trim(),chain_api:$("#walletChain").value.trim(),coingecko_id:$("#walletCoin").value.trim()}};
 }
 async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});if(r.status===401){location.href="login";throw "login";}return [r.ok,await r.json().catch(()=>({})),r.status];}
 async function save(){

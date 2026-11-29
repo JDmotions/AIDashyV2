@@ -4,15 +4,15 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (187 tests)
+python3 -m unittest discover tests -v                      # whole suite (195 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
 | Module | Tests | Scope |
 |--------|------:|-------|
 | `test_engines.py` | 42 | detection + two polls per engine against the HTTP mocks |
-| `test_miner_state.py` | 19 | miner state rules: process name from config (a differently named miner was read as running while frozen), `running` is not taken from one status answer, share delta and GPU work decide mining, anti-flapping memory per host |
-| `test_wallet.py` | 15 | wallet balance + fiat value: validation, atomic units to coins, the address goes to the pool only, each source fails on its own, last good value kept with its age, status never carries the address, apply_config seam |
+| `test_miner_state.py` | 22 | miner state rules: process name from config (a differently named miner was read as running while frozen), `running` is not taken from one status answer, share delta and GPU work decide mining, anti-flapping memory per host |
+| `test_wallet.py` | 20 | wallet balance (pool + chain explorer) + fiat value: validation, atomic units to coins, the address goes to the pool only, each source fails on its own, last good value kept with its age, status never carries the address, apply_config seam |
 | `test_prom.py` | 27 | pure Prometheus helpers, `rates()`, `_finish()` |
 | `test_server_misc.py` | 13 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
@@ -25,7 +25,7 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **187 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
+Expected result: **195 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
 Unexpected Success (marker outdated) must be reported. The three T1 adapter bugs that were pinned here as
 expectedFailure are fixed now — the markers were removed when the patch was applied, so they must stay green.
 

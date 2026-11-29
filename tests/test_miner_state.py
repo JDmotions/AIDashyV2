@@ -47,7 +47,8 @@ class MinerStateTests(unittest.TestCase):
     def test_answers_but_produces_nothing_is_not_ok(self):
         """The old reading took running from the status answer alone. A frozen process still answers its
         HTTP endpoint, so this is the case that hid a gate pause on .76."""
-        st = {"available": True, "running": True, "shares_delta": 0, "gpus": [{"util": 0}]}
+        st = {"available": True, "running": True, "shares_delta": 0, "gpus": [{"util": 0}],
+              "share_age_s": health.SHARE_GRACE_S + 1}
         self.assertEqual(self._verdict(st, T0), (None, None))
         state, reason = self._verdict(st, T0 + health.MIN_SPAN)
         self.assertEqual(state, "stuck")
@@ -86,6 +87,25 @@ class MinerStateTests(unittest.TestCase):
 
     def test_never_polled_has_no_verdict(self):
         self.assertEqual(self._verdict(None), (None, None))
+
+    def test_poll_between_two_shares_is_mining(self):
+        """Found live: SRBMiner sends no GPU util and a share lands every 20-100 s, so most polls see no new
+        share. That is mining, not stuck."""
+        st = {"available": True, "running": True, "shares_delta": 0, "share_age_s": 40,
+              "shares": {"avg_find_time": 97}}
+        self._verdict(st, T0)
+        self.assertEqual(self._verdict(st, T0 + health.MIN_SPAN), ("ok", ("health.ok", {})))
+
+    def test_grace_follows_the_pools_find_time(self):
+        st = {"available": True, "running": True, "shares_delta": 0, "share_age_s": 350,
+              "shares": {"avg_find_time": 97}}          # 4 x 97 = 388 s grace: still mining
+        self._verdict(st, T0)
+        self.assertEqual(self._verdict(st, T0 + health.MIN_SPAN)[0], "ok")
+
+    def test_no_share_evidence_yet_gives_no_verdict(self):
+        st = {"available": True, "running": True}
+        self._verdict(st, T0)
+        self.assertEqual(self._verdict(st, T0 + health.MIN_SPAN), (None, None))
 
 
 class ShareDeltaTests(unittest.TestCase):
