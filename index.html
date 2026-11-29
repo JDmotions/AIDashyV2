@@ -811,6 +811,23 @@ function totals(nodes){
    ${col(t("tot.power"),`${n(S(pW))} / ${n(S(pL))}`,"W",pct(S(pW),S(pL)),H.map(d=>row(label(d),pct(pW(d),pL(d)||pW(d)),`${n(pW(d))} / ${n(pL(d))} W · ${n(mx(d.gpus.map(g=>g.util||0)))} %`,90,99)).join(""),90,99,comb(d=>d.history.gpu_power,"s"),null,"var(--warn)")}
   </div>`;
 }
+// Wallet tile: coins on the pool and their value now. The currency follows the language (de -> EUR, else USD).
+// A missing source shows "–" with its reason in the tooltip, never an estimated number. Hidden in demo mode;
+// the address itself never reaches the client, only its masked form (and not even that while IPs are hidden).
+function walletKpi(){
+  const w=LAST?.wallet; if(DEMO||!w||!w.enabled) return null;
+  const cur=I18N.lang==="de"?"eur":"usd", price=w[cur];
+  const sym=esc(w.symbol||"");
+  const why=(w.errors||[]).map(k=>t(k)).join(" · ");
+  if(w.pending) return ["…",t("kpi.wallet",{coins:"–",sym}),t("wallet.pending")];
+  const coins=w.balance;
+  const fiat=coins!=null&&price!=null?(coins*price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase()}):"–";
+  const ti=[HIDE?"":w.address_mask,
+    w.paid!=null?t("wallet.paid",{coins:n(w.paid,2),sym}):"",
+    price!=null?t("wallet.price",{price:Number(price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase(),maximumFractionDigits:4})}):"",
+    w.pool_at?t("wallet.updated",{time:new Date(w.pool_at*1000).toLocaleTimeString(I18N.locale)}):"", why].filter(Boolean).join("\n");
+  return [esc(fiat),t("kpi.wallet",{coins:n(coins,2),sym}),ti];
+}
 function kpis(nodes){
   const on=nodes.filter(d=>d.online);
   const sum=f=>on.reduce((a,d)=>a+(f(d)||0),0);
@@ -819,7 +836,8 @@ function kpis(nodes){
   const sav=on.find(d=>d.savings)?.savings?.usd;
   const k=[[`${on.length}/${nodes.length}`,t("kpi.online")],[on.filter(isBusy).length,t("kpi.active")],[n(live,1),t("kpi.live")],[n(sum(d=>d.totals.peak_decode_all??d.totals.peak_decode)),t("kpi.peak_decode")],[big(sum(d=>d.totals.best_prefill_all??d.totals.best_prefill)),t("kpi.peak_prefill")],[n(sum(d=>d.gpus.reduce((a,g)=>a+(g.power||0),0)))+" W",t("kpi.power")],
     [`${gib(vU)}/${gib(vT)}`,t("kpi.vram")],[n(sum(d=>d.totals.requests)),t("kpi.requests")],[big(sum(d=>d.totals.prompt)+sum(d=>d.totals.output)),t("kpi.tokens")],[sav!=null?"$"+n(sav,2):"–",t("kpi.saved")],(()=>{const M=Object.values(LAST?.miners||{});return [`${M.filter(m=>m.running).length}/${M.length}`,t("kpi.miners")]})()].filter(x=>!DEMO||x[1]!==t("kpi.miners"));
-  const kh=k.map(([b,s])=>`<div class="kpi"><b>${b}</b><span>${s}</span></div>`).join("");
+  const w=walletKpi(); if(w) k.push(w);
+  const kh=k.map(([b,s,ti])=>`<div class="kpi"${ti?` title="${esc(ti)}"`:""}><b>${b}</b><span>${s}</span></div>`).join("");
   $("#kpis").innerHTML=kh; $("#kpiCard").innerHTML=`<div class="kpis">${kh}</div>`;
 }
 

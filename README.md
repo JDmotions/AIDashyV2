@@ -205,6 +205,21 @@ Under `/config`:
 
 SSH keys (`keys/`) are never part of an export and must be copied separately.
 
+## Wallet balance (optional)
+
+On the config page, under **Wallet**, you can enter your miner address. The dashboard then shows a tile with the
+balance still on the pool and its current value: EUR when the UI is in German, USD in English. The tooltip shows
+what has been paid out so far, the price and how old the pool data is. Defaults: HeroMiners
+(`https://pearl.herominers.com/api`, endpoints `stats` and `stats_address`) and the CoinGecko coin id
+`pearl-2`; both can be changed for another pool or coin.
+
+- The address is sent to the pool only. CoinGecko receives the coin id, nothing else.
+- Both sources are fetched in the background every 5 minutes; a slow source never delays the page.
+- A source that does not answer shows "–" and its reason, never an estimated value. The last good value is kept
+  with its own timestamp.
+- The address never appears in `/api/all` (masked form only, hidden with "Hide IPs"), and the tile is hidden in
+  demo mode.
+
 ## Miner control (optional)
 
 The dashboard can show one GPU miner per machine (hashrate, shares, temperature) and start/stop it
@@ -322,10 +337,10 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 171 tests, standard library only
+python3 -m unittest discover tests      # 187 tests, standard library only
 ```
 
-170 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
+186 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
 phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
 suite covers. Test runs use placeholder values in `/tmp/<package>/`, never a copy of the
 production config with keys or a password hash, and they do not restart the service.

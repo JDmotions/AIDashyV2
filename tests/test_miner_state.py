@@ -168,6 +168,7 @@ class MinerRefreshTests(unittest.TestCase):
         server.miner_refresh(self.HOST)
         st = server.MINER[self.HOST]
         self.assertTrue(st["paused"])
+        self.assertFalse(st.get("starting"))          # the API answered: not a transition
         self.assertEqual(st["paused_by"], "process:pearlminer")
 
     def test_no_configured_name_guesses_nothing(self):
@@ -200,6 +201,19 @@ class MinerRefreshTests(unittest.TestCase):
         st = server.MINER[self.HOST]
         self.assertIs(st["running"], False)
         self.assertIsNone(st.get("note_code"))
+
+    def test_unit_active_with_answering_api_is_not_starting(self):
+        """An answering API on an active unit is a normal running miner. Setting starting here kept health
+        from ever giving a verdict on this host (found live on the systemd miner after f68f5e6)."""
+        import server
+        server._miner_run = lambda host, cfg, what: (0, self._api_body())
+        server.subprocess.run = lambda cmd, capture_output=False, text=False, timeout=None: \
+            type("R", (), {"stdout": "active" if cmd[:2] == ["systemctl", "is-active"] else "S",
+                           "stderr": "", "returncode": 0})()
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIs(st["running"], True)
+        self.assertFalse(st.get("starting"))
 
 
 if __name__ == "__main__":

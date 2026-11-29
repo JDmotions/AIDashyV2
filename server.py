@@ -233,6 +233,15 @@ try:
 except Exception:
     globals()["bench"] = None
 
+# wallet.py: balance of the configured miner address and its fiat value, loaded by path like bench.py, so a
+# missing or broken wallet.py cannot break the request path.
+try:
+    _wspec = _ilu.spec_from_file_location("wallet", ROOT / "wallet.py")
+    globals()["wallet"] = _ilu.module_from_spec(_wspec)
+    _wspec.loader.exec_module(globals()["wallet"])
+except Exception:
+    globals()["wallet"] = None
+
 
 I18N_DIR = ROOT / "i18n"
 _I18N = {}
@@ -1271,7 +1280,7 @@ def miner_refresh(host):
                 # The unit alone is weaker evidence than the miner's own answer: an active unit with a silent
                 # API means "starting", not "running" - health treats starting as a transition and gives no
                 # verdict, and the UI says starting instead of showing the running line with no data.
-                if st["service"] in ("active", "activating"):
+                if st["service"] in ("active", "activating") and not p:
                     st["running"] = True
                     st["starting"] = True
                 # miner-gate freezes the miner via SIGSTOP (unit stays 'active'): report as paused.
@@ -1479,7 +1488,7 @@ def import_config(data, allow_privileged):
     new = {k: data.get(k, CFG.get(k)) for k in ("port", "host", "timeout_s", "poll_s", "rediscover_s",
                                                   "scan_ports", "key_files", "machines", "services", "engines",
                                                   "allowed_hosts", "alert_webhook_url", "alert_command",
-                                                  "alert_debounce_s", "history", "bench")}
+                                                  "alert_debounce_s", "history", "bench", "wallet")}
     imp_keys = [k for k in data.get("keys") or [] if isinstance(k, str) and k.strip()]
     if imp_keys:
         new["keys"] = [{"value": k} for k in imp_keys]
@@ -1601,6 +1610,12 @@ def apply_config(new, miners=None):
     # a hand-typed 99999 become 500 here. Same rule as the history block above.
     bench["max_rows"] = min(BENCH_DEFAULTS["max_rows"], max(10, bench["max_rows"]))
     bench["timeout_s"] = max(1, min(300, bench["timeout_s"]))
+    # wallet block: address, pool API and coin id are validated by wallet.py (one definition of the rules);
+    # an empty address is a valid value and switches the feature off, it is not an error.
+    wal = new.get("wallet") if "wallet" in new else CFG.get("wallet")
+    if wallet is not None:
+        wal, werrs = wallet.validate(wal)
+        err += [M(k) for k in werrs]
     if err:
         return False, err
     restart = int(new.get("port", CFG["port"])) != CFG["port"] or str(new.get("host", CFG["host"])) != CFG["host"]
@@ -1613,7 +1628,7 @@ def apply_config(new, miners=None):
            "key_files": [str(f).strip() for f in new.get("key_files") or [] if str(f).strip()],
            "machines": machines, "services": services,
            "alert_webhook_url": webhook, "alert_command": acmd, "alert_debounce_s": adeb,
-           "history": hist, "bench": bench,
+           "history": hist, "bench": bench, **({"wallet": wal} if wal else {}),
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
            **({"auth": CFG["auth"]} if CFG.get("auth") else {})}
     # CFG_PATH, not ROOT/config.json: a test run with --config must never overwrite the production
@@ -2103,6 +2118,12 @@ class H(BaseHTTPRequestHandler):
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)
             d["miners"] = miner_status()
+            if wallet is not None:
+                try:
+                    d["wallet"] = wallet.status(CFG.get("wallet"), log=log_error)
+                except Exception as ex:
+                    log_error(f"wallet: {type(ex).__name__}: {ex}")
+                    d["wallet"] = {"enabled": True, "errors": ["wallet.pool_failed"]}
             d["remote"] = self._via_tunnel()
             # H3/H4 (read-only): states from the rollup window; alerts fire on transitions
             # only and are delivered in a daemon thread (never delay this response).

@@ -206,6 +206,21 @@ Unter `/config`:
 
 SSH-Schlüssel (`keys/`) sind in keinem Export enthalten und müssen separat kopiert werden.
 
+## Wallet-Kontostand (optional)
+
+Auf der Config-Seite kannst du unter **Wallet** deine Miner-Adresse eintragen. Das Dashboard zeigt dann ein Feld
+mit dem Kontostand, der noch auf dem Pool liegt, und seinem aktuellen Wert: in EUR bei deutscher Oberfläche, in USD
+bei englischer. Der Tooltip zeigt, was bisher ausgezahlt wurde, den Kurs und wie alt die Pool-Daten sind.
+Voreingestellt sind HeroMiners (`https://pearl.herominers.com/api`, Endpunkte `stats` und `stats_address`) und die
+CoinGecko-Coin-ID `pearl-2`; beides lässt sich für einen anderen Pool oder Coin ändern.
+
+- Die Adresse geht nur an den Pool. CoinGecko bekommt die Coin-ID, sonst nichts.
+- Beide Quellen werden im Hintergrund alle 5 Minuten abgefragt; eine langsame Quelle verzögert die Seite nie.
+- Antwortet eine Quelle nicht, steht „–“ mit dem Grund da, nie ein geschätzter Wert. Der letzte gute Wert bleibt
+  mit seinem eigenen Zeitstempel erhalten.
+- Die Adresse steht nie in `/api/all` (nur maskiert, bei „IPs verbergen“ gar nicht), und im Demo-Modus ist das
+  Feld ausgeblendet.
+
 ## Miner-Steuerung (optional)
 
 Das Dashboard kann pro Rechner einen GPU-Miner anzeigen (Hashrate, Shares, Temperatur) und per
@@ -326,10 +341,10 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 171 Tests, nur Standardbibliothek
+python3 -m unittest discover tests      # 187 Tests, nur Standardbibliothek
 ```
 
-170 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
+186 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
 Rate zeigt Phase prefill, was ein per-Adapter-Flag braucht). `tests/README.md` listet die offenen Punkte und
 was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/<paket>/`, nie eine Kopie der
 Produktionsconfig mit Keys oder Passwort-Hash, und starten den Dienst nicht neu.
