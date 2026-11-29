@@ -91,6 +91,15 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
     </div>
   </section>
 
+  <section class="card" id="gateCard" hidden>
+    <h2 data-i18n="cfg.gate"></h2>
+    <p class="hint" data-i18n-html="cfg.gate_hint"></p>
+    <div class="row-actions"><label><input type="checkbox" id="gateOn"><span data-i18n="cfg.gate_enabled"></span></label></div>
+    <table><tbody>
+      <tr><td data-i18n="cfg.gate_resume"></td><td><input type="number" id="gateResume" min="10" max="3600"></td></tr>
+    </tbody></table>
+  </section>
+
   <section class="card">
     <h2 data-i18n="cfg.wallet"></h2>
     <p class="hint" data-i18n-html="cfg.wallet_hint"></p>
@@ -173,6 +182,11 @@ function fill(c){CFG=c;
   // bench block: the switch is editable here, so fill must set it from the server answer rather than leave
   // the checkbox on its markup default after a language change or a save
   $("#benchOn").checked=Boolean((c.bench||{}).enabled);
+  const g=c.gate||{};
+  // the gate section only exists for a setup with at least one detected miner
+  $("#gateCard").hidden=!(c.miners_detected>0);
+  $("#gateOn").checked=Boolean(g.enabled);
+  $("#gateResume").value=g.resume_after_s??60;
   const w=c.wallet||{};
   $("#walletOn").checked=Boolean(w.enabled);
   $("#walletAddr").value=w.address||"";
@@ -193,6 +207,7 @@ function gather(){
     scan_ports:$("#scan_ports").value, rediscover_s:+$("#rediscover_s").value, poll_s:+$("#poll_s").value,
     timeout_s:+$("#timeout_s").value, port:+$("#port").value, host:$("#host").value.trim(), rev:CFG?.rev,
     bench:{enabled:$("#benchOn").checked},
+    gate:{enabled:$("#gateOn").checked,resume_after_s:+$("#gateResume").value},
     wallet:{enabled:$("#walletOn").checked,address:$("#walletAddr").value.trim(),
             pool_api:$("#walletPool").value.trim(),chain_api:$("#walletChain").value.trim(),coingecko_id:$("#walletCoin").value.trim()}};
 }

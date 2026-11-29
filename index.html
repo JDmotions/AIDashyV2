@@ -351,6 +351,14 @@ const QP=new URLSearchParams(location.search);
 const DEMO=QP.has("demo");   // neutral screenshots: IPs masked, miner info and logout link hidden
 let HIDE=DEMO||(QP.has("hideip")?QP.get("hideip")==="1":localStorage.getItem('cd_hide_ip')==='1');
 const ip=h=>HIDE?'•••.•••.•.'+String(h||'').split('.').pop().replace(/./g,'•'):esc(h);
+// SHOT: the page is rendered by the server-side screenshot (bin/shot.mjs). Wallet values are masked there and
+// while IPs are hidden, because both are the "share this view" modes.
+const SHOT=QP.get("shot")==="1";
+// Every text that can carry a host (reason params, server notes, gate errors) goes through scrub() before it is
+// escaped: masking only the card's host line left the IPs in the miner texts. Raw text in, raw text out.
+const IPV4=/\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const scrub=s=>HIDE?String(s??"").replace(IPV4,'•••.•••.•.•••'):String(s??"");
+const tS=(k,p)=>scrub(t(k,p||{}));
 const hps=v=>{if(v==null)return"–";const u=["H/s","kH/s","MH/s","GH/s","TH/s","PH/s"];let i=0;while(v>=1000&&i<u.length-1){v/=1000;i++}return n(v,2)+" "+u[i]};
 let SHOWN_MINER=new Set();
 // B2: health states (/api/all -> health.nodes/health.miners) as badges. The reason is
@@ -360,7 +368,7 @@ function healthBadge(h){
   if(!h) return "";
   const r=h.reason||{};
   return `<div class="badge b-${esc(h.state)}"><span class="bdg">${esc(t("health."+h.state))}</span>`
-    +(r.key?`<span class="bwhy">${esc(t(r.key,r.params||{}))}</span>`:"")+"</div>";
+    +(r.key?`<span class="bwhy">${esc(tS(r.key,r.params))}</span>`:"")+"</div>";
 }
 // Miner states come from health.miners as {key:"miner.stuck", params:{host, unit}}
 function minerBadge(host){
@@ -371,20 +379,25 @@ function minerBadge(host){
 // T1: p95 below min samples carries its reason; every other None field shows t1.no_report
 function t1Text(d){
   const r=d.ttft_p95_reason;
-  return r?t(r.key,r.params||{}):t("t1.no_report");
+  return r?tS(r.key,r.params):t("t1.no_report");
 }
+// Miner UI only for miners that were detected (a usable status answer at least once, sticky on the server).
+// No detected miner -> no miner box, no miner KPI, no gate line: the tool is also used without any miner.
+const minersSeen=()=>Object.values(LAST?.miners||{}).filter(m=>m.detected);
 function minerBox(host){
   if(DEMO) return "";
-  const m=LAST?.miners?.[host]; if(!m||SHOWN_MINER.has(host)) return ""; SHOWN_MINER.add(host);
+  const m=LAST?.miners?.[host]; if(!m||!m.detected||SHOWN_MINER.has(host)) return ""; SHOWN_MINER.add(host);
   const mb=minerBadge(host);
   const pend=m.pending, on=pend?pend==="start":!!m.running;
   // running is not a single flag any more: it can be null when the status answer was empty, so the reason
   // key from health names the state instead of a bare "off". The params can carry server-provided text, so
   // the whole string goes through esc() like the health badge does.
   const why=(LAST?.health?.miners?.[host]||{}).reason;
-  const info=!m.available?esc(m.note_code?t(m.note_code):m.note||t("miner.na")):pend?(pend==="start"?t("miner.starting"):t("miner.stopping")):m.running?
-    `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:why&&why.key?esc(t(why.key,why.params||{})):m.paused?t("miner.paused"):t("miner.off");
-  return `<div class="miner">${mb}<span>${t("miner.label")}</span><div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
+  const info=!m.available?esc(scrub(m.note_code?t(m.note_code):m.note||t("miner.na"))):pend?(pend==="start"?t("miner.starting"):t("miner.stopping")):m.running?
+    `<b>${hps(m.hashrate)}</b> · Shares ${m.shares?`${m.shares.accepted}/${m.shares.total}${m.shares.rejected?` (${t("miner.rejected",{n:m.shares.rejected})})`:""}`:"–"} · ${(m.gpus||[]).map(g=>`${g.temp}°C ${g.power||"?"}W`).join(" · ")} · ${dur(m.uptime)}`:why&&why.key?esc(tS(why.key,why.params)):m.paused?t("miner.paused"):t("miner.off");
+  const g=(LAST?.gate||{})[host];
+  const gi=g&&g.enabled&&(g.state||g.blocked)?`<div class="mi" style="margin-top:4px">${t("gate.label")}${g.state?" · "+t("gate."+g.state):""}${g.last_error?` · <span style="color:var(--bad)">${esc(tS("gate.error",{note:/^gate\./.test(g.last_error)?t(g.last_error):g.last_error}))}</span>`:""}${g.blocked?` · <span style="color:var(--warn)">${esc(t(g.blocked))}</span>`:""}</div>`:"";
+  return `<div class="miner">${mb}<span>${t("miner.label")}</span>${gi}<div class="mi">${info}</div><button class="sw ${on?"on":""} ${pend?"pend":""}" ${!m.available||pend?"disabled":""} title="${on?t("miner.stop"):t("miner.start")}" data-host="${esc(host)}" data-action="${on?"stop":"start"}"></button></div>`;
 }
 async function minerToggle(host,action,btn){
   const name=(LAST.nodes.find(d=>d.host===host)||{}).machine||host;
@@ -401,7 +414,7 @@ const isBusy=d=>d.online&&(d.state&&d.state!=="idle"&&d.state!=="loaded"||d.in_f
 
 function card(d){
   const c=colorOf(d);
-  if(!d.online) return `<div class="card" style="--nc:var(--bad)"><div class="nh"><span class="dot off"></span><div><h2>${esc(d.name)}</h2><div class="sub">${esc(d.machine||"")}${d.role?" · "+esc(d.role):""} · ${ip(d.host)}${d.port?":"+d.port:""}</div></div>${d.ui?`<a href="${esc(d.ui)}" target="_blank">${t("node.open")}</a>`:""}</div>${healthBadge(LAST?.health?.nodes?.[d.id])}<div class="err">${d.port?t("node.offline"):t("node.no_engine")}<br>${esc(d.error_code?t(d.error_code,d.error_params):d.error)}</div>${minerBox(d.host)}</div>`;
+  if(!d.online) return `<div class="card" style="--nc:var(--bad)"><div class="nh"><span class="dot off"></span><div><h2>${esc(d.name)}</h2><div class="sub">${esc(d.machine||"")}${d.role?" · "+esc(d.role):""} · ${ip(d.host)}${d.port?":"+d.port:""}</div></div>${d.ui?`<a href="${esc(d.ui)}" target="_blank">${t("node.open")}</a>`:""}</div>${healthBadge(LAST?.health?.nodes?.[d.id])}<div class="err">${d.port?t("node.offline"):t("node.no_engine")}<br>${esc(scrub(d.error_code?t(d.error_code,d.error_params):d.error))}</div>${minerBox(d.host)}</div>`;
   const T=d.totals, busy=isBusy(d), h=d.history;
   const vramU=d.gpus.reduce((a,g)=>a+(g.mem_used||0),0), vramT=d.gpus.reduce((a,g)=>a+(g.mem_total||0),0);
   const powU=d.gpus.reduce((a,g)=>a+(g.power||0),0), powL=d.gpus.reduce((a,g)=>a+(g.power_limit||0),0);
@@ -690,7 +703,7 @@ function renderBenchRuns(){
       +`<td>${r.decode_tok_s!=null?n(r.decode_tok_s,1):"–"}</td>`
       +`<td>${r.tokens!=null?n(r.tokens):"–"}</td>`
       +`<td>${r.wall_s!=null?n(r.wall_s,2)+" s":"–"}</td>`
-      +`<td>${ok?`<b style="color:var(--ok)">${esc(t("bench.ok"))}</b>`:esc(known?t(err,{e:"",n:r.in_flight??0}):(err||t("bench.no_data")))}</td></tr>`;
+      +`<td>${ok?`<b style="color:var(--ok)">${esc(t("bench.ok"))}</b>`:esc(scrub(known?t(err,{e:"",n:r.in_flight??0}):(err||t("bench.no_data"))))}</td></tr>`;
   }
   el.insertAdjacentHTML("beforeend",h+"</table>");
 }
@@ -817,16 +830,17 @@ function totals(nodes){
 function walletKpi(){
   const w=LAST?.wallet; if(DEMO||!w||!w.enabled) return null;
   const cur=I18N.lang==="de"?"eur":"usd", price=w[cur];
-  const sym=esc(w.symbol||"");
+  const sym=esc(w.symbol||""), symT=w.symbol||"";     // symT for the tooltip: title="${esc(ti)}" escapes once
   const why=(w.errors||[]).map(k=>t(k)).join(" · ");
   if(w.pending) return ["…",t("kpi.wallet",{coins:"–",sym}),t("wallet.pending")];
   const coins=w.total;                          // wallet on the chain + still on the pool; null if a part is missing
   const money=v=>v!=null&&price!=null?(v*price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase()}):"–";
   const fiat=money(coins);
-  const ti=[HIDE?"":w.address_mask,
-    w.chain_enabled?t("wallet.chain",{coins:n(w.chain,4),sym,fiat:money(w.chain)}):"",
-    w.balance!=null?t("wallet.pool_open",{coins:n(w.balance,4),sym,fiat:money(w.balance)}):"",
-    w.paid!=null?t("wallet.paid",{coins:n(w.paid,2),sym}):"",
+  if(SHOT||HIDE) return ["•••• "+(cur==="eur"?"€":"$"),t("kpi.wallet",{coins:"••••",sym}),t("wallet.masked")];
+  const ti=[w.address_mask,
+    w.chain_enabled?t("wallet.chain",{coins:n(w.chain,4),sym:symT,fiat:money(w.chain)}):"",
+    w.balance!=null?t("wallet.pool_open",{coins:n(w.balance,4),sym:symT,fiat:money(w.balance)}):"",
+    w.paid!=null?t("wallet.paid",{coins:n(w.paid,2),sym:symT}):"",
     price!=null?t("wallet.price",{price:Number(price).toLocaleString(I18N.locale,{style:"currency",currency:cur.toUpperCase(),maximumFractionDigits:4})}):"",
     w.pool_at?t("wallet.updated",{time:new Date(w.pool_at*1000).toLocaleTimeString(I18N.locale)}):"", why].filter(Boolean).join("\n");
   return [esc(fiat),t("kpi.wallet",{coins:n(coins,2),sym}),ti];
@@ -838,7 +852,7 @@ function kpis(nodes){
   const vU=sum(d=>d.gpus.reduce((a,g)=>a+(g.mem_used||0),0)),vT=sum(d=>d.gpus.reduce((a,g)=>a+(g.mem_total||0),0));
   const sav=on.find(d=>d.savings)?.savings?.usd;
   const k=[[`${on.length}/${nodes.length}`,t("kpi.online")],[on.filter(isBusy).length,t("kpi.active")],[n(live,1),t("kpi.live")],[n(sum(d=>d.totals.peak_decode_all??d.totals.peak_decode)),t("kpi.peak_decode")],[big(sum(d=>d.totals.best_prefill_all??d.totals.best_prefill)),t("kpi.peak_prefill")],[n(sum(d=>d.gpus.reduce((a,g)=>a+(g.power||0),0)))+" W",t("kpi.power")],
-    [`${gib(vU)}/${gib(vT)}`,t("kpi.vram")],[n(sum(d=>d.totals.requests)),t("kpi.requests")],[big(sum(d=>d.totals.prompt)+sum(d=>d.totals.output)),t("kpi.tokens")],[sav!=null?"$"+n(sav,2):"–",t("kpi.saved")],(()=>{const M=Object.values(LAST?.miners||{});return [`${M.filter(m=>m.running).length}/${M.length}`,t("kpi.miners")]})()].filter(x=>!DEMO||x[1]!==t("kpi.miners"));
+    [`${gib(vU)}/${gib(vT)}`,t("kpi.vram")],[n(sum(d=>d.totals.requests)),t("kpi.requests")],[big(sum(d=>d.totals.prompt)+sum(d=>d.totals.output)),t("kpi.tokens")],[sav!=null?"$"+n(sav,2):"–",t("kpi.saved")],(()=>{const M=minersSeen();return M.length?[`${M.filter(m=>m.running).length}/${M.length}`,t("kpi.miners")]:null})()].filter(x=>x&&(!DEMO||x[1]!==t("kpi.miners")));
   const w=walletKpi(); if(w) k.push(w);
   const kh=k.map(([b,s,ti])=>`<div class="kpi"${ti?` title="${esc(ti)}"`:""}><b>${b}</b><span>${s}</span></div>`).join("");
   $("#kpis").innerHTML=kh; $("#kpiCard").innerHTML=`<div class="kpis">${kh}</div>`;

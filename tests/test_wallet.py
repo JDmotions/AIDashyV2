@@ -103,6 +103,15 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(out["eur"], 1.49)
         self.assertEqual(out["errors"], ["wallet.pool_failed"])
 
+    def test_partial_pool_answer_keeps_the_last_good_balance(self):
+        """Crosscheck (Maya) bug: "paid" without "balance" dropped the kept balance, total went to "-" silently."""
+        good = wallet._merge(None, wallet.fetch(CFG, get=fake_get([])))
+        partial = dict(good, balance=None, paid=99.0, at=good["at"] + 300)
+        merged = wallet._merge(good, partial)
+        self.assertAlmostEqual(merged["balance"], 12.345)
+        self.assertEqual(merged["paid"], 99.0)                     # the new field is taken
+        self.assertEqual(merged["pool_at"], good["pool_at"])       # the balance keeps its own age
+
     def test_failed_refetch_keeps_the_last_good_value_with_its_age(self):
         good = wallet._merge(None, wallet.fetch(CFG, get=fake_get([])))
         later = wallet.fetch(CFG, get=fake_get([], fail=("pool", "price")))

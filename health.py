@@ -40,6 +40,7 @@ STUCK_AFTER_S = 60     # rule: rate zero while a request is in flight for more t
 METRICS_GAP_N = 3      # rule: engine answers but metrics are missing N samples in a row
 BAD_N = 2              # rule: out-of-range/non-finite metric in N samples in a row
 SHARE_GRACE_S = 300    # miner: no share growth for at least this long (or 4x avg find time) before "no shares"
+SHARE_GRACE_MAX_S = 3600   # upper bound: a reported avg_find_time cannot postpone a verdict for longer
 MIN_SPAN = 10          # minimum span of a trailing run before offline/degraded wins (anti-flapping)
 OFFLINE_N = 2          # rule: no answer in N samples in a row (plus MIN_SPAN) before "offline"
 # Miner states are keyed by host and live in their own dict, so they cannot collide with the node
@@ -308,7 +309,7 @@ def _miner_state(host, st, mcfg, now=None):
     # So "no share growth" only counts after a grace window: max(SHARE_GRACE_S, 4 x the pool's avg find time).
     # SRBMiner reports no GPU utilisation, so share age is the evidence; util is used where a miner sends it.
     avg = _num((st.get("shares") or {}).get("avg_find_time"))
-    grace = max(SHARE_GRACE_S, 4 * avg) if avg else SHARE_GRACE_S
+    grace = min(SHARE_GRACE_MAX_S, max(SHARE_GRACE_S, 4 * avg)) if avg else SHARE_GRACE_S
     age = _num(st.get("share_age_s"))
     mining = bool((util and util > 0) or st.get("shares_delta") or (age is not None and age < grace))
     if st.get("running") and not mining and age is None:

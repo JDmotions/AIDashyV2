@@ -242,6 +242,19 @@ try:
 except Exception:
     globals()["wallet"] = None
 
+# gate.py: the miner gate back into the project (it was external and failed once to resume). Signals need
+# sudo -n or a polkit rule; when that is missing the gate reports "not executed" with rc instead of claiming
+# a pause. Missing or broken gate.py cannot break the request path.
+try:
+    _gspec = _ilu.spec_from_file_location("gate", ROOT / "gate.py")
+    globals()["gate"] = _ilu.module_from_spec(_gspec)
+    _gspec.loader.exec_module(globals()["gate"])
+except Exception:
+    globals()["gate"] = None
+else:
+    gate.REMOTE = lambda host, cfg, what: _miner_run(host, cfg, what)
+    gate.STATE_FILE = str(Path(CFG_PATH).parent / "gate-state.json")
+
 
 I18N_DIR = ROOT / "i18n"
 _I18N = {}
@@ -845,6 +858,13 @@ def history_cfg():
     return out
 
 
+def gate_cfg(cfg=None):
+    """Gate options, defaults for anything missing or unparseable. Rules and bounds live in gate.py
+    (one definition), so this reader cannot disagree with the module that acts on them."""
+    return gate.cfg_gate(cfg or CFG) if gate is not None else dict({"enabled": False, "resume_after_s": 60,
+                                                                    "pause_flag": "/run/miner.paused"})
+
+
 def bench_cfg():
     """Benchmark options from config.json, defaults for anything missing or unparseable. `enabled` decides
     both the page on the main view and whether a run is allowed; it is not a display filter, so a disabled
@@ -912,6 +932,26 @@ def sampler_loop():
             d = collect_all(sampler=True)
             SAMPLER["rounds"] += 1
             SAMPLER["rows"] += store_wave(d, now=t0)
+            if gate is not None and gate_cfg(CFG)["enabled"]:
+                # one decision per host per round, in the single sampler thread. A failed action keeps its
+                # cause in the state and clears the idle run, so it does not retry on every poll.
+                # Per machine, not per engine: two engines on one host share the GPU, so the host is busy when
+                # any of them has a request in flight. Per-engine calls let an idle engine overwrite a busy one.
+                hosts = {}
+                for node in d.get("nodes") or []:
+                    h = node.get("host")
+                    busy = bool(node.get("online")) and int(node.get("in_flight") or 0) > 0
+                    hosts[h] = hosts.get(h, False) or busy
+                for h, busy in hosts.items():
+                    with MINER_LOCK:
+                        running = (MINER.get(h) or {}).get("running")
+                    try:
+                        act, info = gate.evaluate({"host": h, "busy": busy, "miner_running": running},
+                                                  CFG.get("miners"), gate_cfg(CFG))
+                        if act in ("pause", "resume", "failed"):
+                            log_error(f"gate {act} {h}: {info['key']} {info.get('params', {})}")
+                    except Exception as ex:
+                        log_error(f"gate: {type(ex).__name__}: {ex}")
             SAMPLER["last_round_s"] = time.time() - t0
         except Exception as ex:
             log_error(f"sampler: {type(ex).__name__}: {ex}")
@@ -1254,15 +1294,27 @@ def _miner_parse(out):
                       "fan": g.get("fan_speed_percent")} for g in d.get("gpu_devices") or []]}
 
 
+class _MinerUnreachable(Exception):
+    """ssh itself failed (rc 255): the miner's state is unknown, not off."""
+
+
 def miner_refresh(host):
     cfg = (CFG.get("miners") or {}).get(host)
     if not cfg:
+        # a host removed from the config: its share memory goes too, so the map is bounded by the config
+        MINER_SHARES.pop(host, None)
         return
     if cfg.get("enabled") is False:
         st = {"available": False, "note": cfg.get("note") or "deaktiviert", **({} if cfg.get("note") else {"note_code": "miner.disabled"})}
     else:
         try:
             rc, out = _miner_run(host, cfg, "status")
+            if cfg["kind"] != "systemd" and rc == 255:
+                # rc 255 is ssh's own failure (connection refused, timeout, key rejected). Its error text is a
+                # non-empty answer without the process name, which the listing rule below would read as "off";
+                # a network blip is an unknown state (stale), not a stopped miner. curl's own rc (7 = API down)
+                # is still read as before, because then the listing did answer.
+                raise _MinerUnreachable(out.strip()[-120:])
             p = _miner_parse(out)
             st = {"available": True, **(p or {"running": False})}
             # An empty answer is not a miner state: rc=0 with no body comes from the API path returning ""
@@ -1310,12 +1362,23 @@ def miner_refresh(host):
                         st.update(running=False, paused=True, paused_by="process:" + name)
                     elif stat:
                         st["process_state"] = stat.split()[0]
+        except _MinerUnreachable as ex:
+            log_error(f"miner {host}: ssh failed: {ex}")
+            st = {"available": False, "note_code": "miner.ssh_failed"}
         except Exception as ex:
             log_error(f"miner {host}: {type(ex).__name__}: {ex}")
             st = {"available": False, "note": f"{type(ex).__name__}: {ex}"}
+    if gate is not None and gate.paused_by_gate(host) and st.get("running") is not True:
+        # stopped or frozen by the gate on purpose: a state, not an error (health shows "paused", no alarm)
+        st.update(running=False, paused=True, paused_by="gate")
     st["at"] = time.time()
     with MINER_LOCK:
-        MINER[host] = {**st, "pending": MINER.get(host, {}).get("pending")}
+        # "detected": the miner gave a usable status at least once since start (running, paused or starting).
+        # Sticky on purpose: one ssh blip must not make the miner UI disappear and come back. A disabled or never
+        # reachable miner stays undetected, and the UI hides everything miner-related until one is detected.
+        seen = bool(MINER.get(host, {}).get("detected")) or (
+            st.get("available") is True and (st.get("running") is not None or st.get("paused") or st.get("starting")))
+        MINER[host] = {**st, "detected": seen, "pending": MINER.get(host, {}).get("pending")}
         MINER_BUSY.discard(host)
 
 
@@ -1349,6 +1412,8 @@ def miner_action(host, action):
         return False, cfg.get("note") or M("miner.disabled")
     with MINER_LOCK:
         MINER.setdefault(host, {})["pending"] = action
+    if gate is not None:
+        gate.forget(host)                  # a hand switch wins over the gate (no resume/re-pause against it)
     try:
         rc, out = _miner_run(host, cfg, action)
     except Exception as ex:
@@ -1441,6 +1506,9 @@ def public_config():
     c["keys"] = [{"index": i, "mask": mask(k)} for i, k in enumerate(CFG.get("keys") or [])]
     c.pop("auth", None)
     c.pop("miners", None)
+    with MINER_LOCK:
+        conf = CFG.get("miners") or {}
+        c["miners_detected"] = sum(1 for h, m in MINER.items() if m.get("detected") and h in conf)
     c["allowed_hosts"] = list(CFG.get("allowed_hosts") or [])
     # all known third-party engines with default ports (for the config step "Other engines")
     c["engine_catalog"] = [{"id": k, "name": engines.DEFAULTS[k][0], "ports": engines.PORTS[k]} for k in engines.ORDER]
@@ -1502,7 +1570,7 @@ def import_config(data, allow_privileged):
     new = {k: data.get(k, CFG.get(k)) for k in ("port", "host", "timeout_s", "poll_s", "rediscover_s",
                                                   "scan_ports", "key_files", "machines", "services", "engines",
                                                   "allowed_hosts", "alert_webhook_url", "alert_command",
-                                                  "alert_debounce_s", "history", "bench", "wallet")}
+                                                  "alert_debounce_s", "history", "bench", "wallet", "gate")}
     imp_keys = [k for k in data.get("keys") or [] if isinstance(k, str) and k.strip()]
     if imp_keys:
         new["keys"] = [{"value": k} for k in imp_keys]
@@ -1630,6 +1698,12 @@ def apply_config(new, miners=None):
     if wallet is not None:
         wal, werrs = wallet.validate(wal)
         err += [M(k) for k in werrs]
+    # gate block: the switch and the resume window. Signals are only sent for a process named in the miner
+    # config, so a gate entry without a process name stays readable but does nothing (reported as such).
+    gt = new.get("gate") if "gate" in new else CFG.get("gate")
+    if gate is not None:
+        gt, gerrs = gate.validate(gt)
+        err += [M(k) for k in gerrs]
     if err:
         return False, err
     restart = int(new.get("port", CFG["port"])) != CFG["port"] or str(new.get("host", CFG["host"])) != CFG["host"]
@@ -1643,6 +1717,7 @@ def apply_config(new, miners=None):
            "machines": machines, "services": services,
            "alert_webhook_url": webhook, "alert_command": acmd, "alert_debounce_s": adeb,
            "history": hist, "bench": bench, **({"wallet": wal} if wal else {}),
+           **({"gate": gt} if gt else {}),
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
            **({"auth": CFG["auth"]} if CFG.get("auth") else {})}
     # CFG_PATH, not ROOT/config.json: a test run with --config must never overwrite the production
@@ -1709,7 +1784,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(500, T(self._lang(), "srv.shot_missing").encode(), "text/plain; charset=utf-8")
         with SHOT_LOCK, tempfile.TemporaryDirectory(prefix="cd-shot-") as tmp:
             out = Path(tmp) / "shot.png"
-            url = f"http://127.0.0.1:{CFG.get('port', 8095)}/?stil={stil}&hideip={hide}&alle=1&kopf=1"
+            url = f"http://127.0.0.1:{CFG.get('port', 8095)}/?stil={stil}&hideip={hide}&shot=1&alle=1&kopf=1"
             try:
                 r = subprocess.run([node, str(ROOT / "bin" / "shot.mjs"), url, str(w), str(dpr), str(mobile), str(out)],
                                    capture_output=True, text=True, timeout=90, env={**os.environ, "CHROME": chrome})
@@ -2132,6 +2207,8 @@ class H(BaseHTTPRequestHandler):
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)
             d["miners"] = miner_status()
+            if gate is not None:
+                d["gate"] = {h: gate.status(h, gate_cfg(CFG), m) for h, m in (CFG.get("miners") or {}).items()}
             if wallet is not None:
                 try:
                     d["wallet"] = wallet.status(CFG.get("wallet"), log=log_error)

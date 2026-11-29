@@ -29,3 +29,6 @@ ref-strata-fleet-v28/
 tests/_artifacts/
 # Local tunnel settings (e-mail)
 tunnel.env
+
+# gate runtime state (which miners the gate holds paused; survives a restart)
+gate-state.json*

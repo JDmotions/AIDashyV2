@@ -222,6 +222,33 @@ class MinerRefreshTests(unittest.TestCase):
         self.assertIs(st["running"], False)
         self.assertIsNone(st.get("note_code"))
 
+    def test_ssh_failure_is_unknown_not_off(self):
+        """Crosscheck (Maya) bug: ssh's own error text is a non-empty answer without the process name, and was
+        read as "off" - a network blip raised a stuck alarm. rc 255 means ssh failed: state unknown (stale)."""
+        import server, health
+        server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
+        server._miner_run = lambda host, cfg, what: (255, "ssh: connect to host 192.0.2.99 port 22: Connection refused\r\n")
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIs(st["available"], False)
+        self.assertNotIn("running", st)
+        self.assertEqual(st["note_code"], "miner.ssh_failed")
+
+    def test_detected_is_sticky_and_unreachable_stays_hidden(self):
+        """The miner UI is only shown for detected miners. One good answer detects it; a later ssh blip keeps it
+        detected (no flicker); a miner that never answered usably stays undetected (UI hidden)."""
+        import server
+        server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
+        server._miner_run = lambda host, cfg, what: (255, "ssh: connect to host: Connection timed out")
+        server.miner_refresh(self.HOST)
+        self.assertIs(server.MINER[self.HOST]["detected"], False)
+        server._miner_run = lambda host, cfg, what: (7, "INFO: No tasks are running which match the criteria.")
+        server.miner_refresh(self.HOST)                          # a known state (off) counts as detected
+        self.assertIs(server.MINER[self.HOST]["detected"], True)
+        server._miner_run = lambda host, cfg, what: (255, "ssh: connect to host: Connection timed out")
+        server.miner_refresh(self.HOST)
+        self.assertIs(server.MINER[self.HOST]["detected"], True)
+
     def test_unit_active_with_answering_api_is_not_starting(self):
         """An answering API on an active unit is a normal running miner. Setting starting here kept health
         from ever giving a verdict on this host (found live on the systemd miner after f68f5e6)."""

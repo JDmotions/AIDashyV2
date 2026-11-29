@@ -190,12 +190,18 @@ def _merge(prev, new):
         new["chain_at"] = new["at"] if new.get("chain") is not None else None
         return new
     merged = dict(new)
-    if new.get("balance") is None and new.get("paid") is None and prev.get("balance") is not None:
-        for k in ("balance", "paid", "symbol"):
-            merged[k] = prev.get(k)
+    # Per field, not per answer: a pool answer with "paid" but without "balance" kept nothing before, and the
+    # total went to "–" with no reason. The balance keeps its own age (pool_at of the answer that carried it).
+    if new.get("balance") is None and prev.get("balance") is not None:
+        merged["balance"] = prev.get("balance")
         merged["pool_at"] = prev.get("pool_at", prev.get("at"))
-    else:
+        for k in ("paid", "symbol"):
+            if new.get(k) is None:
+                merged[k] = prev.get(k)
+    elif new.get("balance") is not None or new.get("paid") is not None:
         merged["pool_at"] = new["at"]
+    else:
+        merged["pool_at"] = prev.get("pool_at")
     if new.get("chain") is None and prev.get("chain") is not None:
         merged["chain"], merged["chain_tx"] = prev.get("chain"), prev.get("chain_tx")
         merged["chain_at"] = prev.get("chain_at", prev.get("at"))
@@ -215,8 +221,11 @@ def _refresh(cfg, key, log):
         if log:
             log(f"wallet: {type(ex).__name__}: {ex}")
     with _LOCK:
-        prev = _STATE["data"] if _STATE["key"] == key else None
-        _STATE.update(at=time.time(), busy=False, key=key, data=_merge(prev, data))
+        try:
+            prev = _STATE["data"] if _STATE["key"] == key else None
+            _STATE.update(at=time.time(), key=key, data=_merge(prev, data))
+        finally:
+            _STATE["busy"] = False                 # reset path: a failed merge must not leave "pending" forever
 
 
 def status(cfg, log=None, now=None):
