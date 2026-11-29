@@ -1260,6 +1260,11 @@ def miner_refresh(host):
             # is the starting state (health gives no verdict on a transition), never a running verdict
             if not p and cfg.get("process") and cfg["process"].lower() in out.lower():
                 st.update(starting=True)
+            elif not p and cfg.get("process") and out.strip() and cfg["kind"] != "systemd":
+                # The process listing answered and the configured process is not in it: that is a known
+                # state (off), not an unknown one - "status answer empty" would name the wrong cause.
+                st["running"] = False
+                st.pop("note_code", None)
             if cfg["kind"] == "systemd":
                 r = subprocess.run(["systemctl", "is-active", cfg["unit"]], capture_output=True, text=True)
                 st["service"] = r.stdout.strip()

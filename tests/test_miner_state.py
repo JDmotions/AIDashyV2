@@ -192,6 +192,15 @@ class MinerRefreshTests(unittest.TestCase):
         self.assertEqual(st.get("note_code"), "miner.no_answer")  # the answer is still named as silent
         self.assertEqual(st.get("shares_delta"), None)
 
+    def test_process_listing_without_the_process_is_off_not_unknown(self):
+        import server
+        server.CFG["miners"][self.HOST] = {"kind": "ssh", "process": "SRBMiner-MULTI.exe"}
+        server._miner_run = lambda host, cfg, what: (7, "INFO: No tasks are running which match the criteria.\r\n")
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIs(st["running"], False)
+        self.assertIsNone(st.get("note_code"))
+
 
 if __name__ == "__main__":
     unittest.main()
