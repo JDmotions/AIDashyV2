@@ -313,6 +313,7 @@ body.th-grad table th,body.th-img table th,body.th-cus table th{background:trans
     <div class="sec"><span data-i18n="bench.title"></span> <span class="scope" data-i18n="bench.hint"></span></div>
     <div class="bench-bar" id="benchBar" data-sig=""></div>
     <div class="sub" id="benchMsg" aria-live="polite"></div>
+    <div id="benchSuite"></div>
     <div id="benchCmp"></div>
     <div id="benchBest"></div>
     <div id="benchRuns"></div>
@@ -539,7 +540,7 @@ function setBenchRange(r){                       // a click re-reads only the hi
   if(!BENCH_RANGES.includes(r)) return;
   BENCH_RANGE=r; try{localStorage.setItem("cd_bench_range",r)}catch(e){}
   BENCH_HIST=null;                               // never show the previous range under the new button
-  renderBench(); loadBenchHistory(); loadBenchCompare();   // the range applies to the comparison too
+  renderBench(); loadBenchHistory(); loadBenchCompare(); loadSuiteCompare();   // the range applies to the suite table too
 }
 async function loadBenchList(force){
   if(BENCH_LISTED&&!force) return;
@@ -558,6 +559,7 @@ async function loadBenchList(force){
   // tab list has to be rebuilt here too - otherwise a newly enabled bench would stay hidden until the next poll.
   applyTabs();
   loadBenchHistory();
+  loadSuiteCompare();
 }
 // Comparison across systems (/api/bench/compare): grouped by profile, sortable, not in arrival order.
 let BENCH_CMP=null, BENCH_SORT=localStorage.getItem("cd_bench_sort")||"decode_med";
@@ -656,6 +658,7 @@ function renderBench(){
   renderBenchCompare();
   renderBenchBest();
   renderBenchRuns();
+  renderBenchSuite();
   benchStatusRender();
 }
 // Text for a message key with the params the route sends next to it
@@ -669,9 +672,11 @@ function renderBenchBest(){
   const rows=(BENCH_HIST&&Array.isArray(BENCH_HIST.best))?BENCH_HIST.best:[];
   const head=`<div class="sec">${esc(t("bench.bests"))} <span class="scope">${esc(t("bench.bests_note"))}</span></div>`;
   if(!rows.length){el.innerHTML=head+`<div class="sub">${esc(t("bench.no_data"))}</div>`;return;}
+  // a best of another series (other prompt set or an older measurement method) is not a best for today's runs:
+  // only the reason is shown, never its numbers
+  if(BENCH_HIST.comparable===false){el.innerHTML=head+`<div class="sub">${esc(benchMsg("bench.not_comparable",BENCH_HIST))}</div>`;return;}
   const cols=["col_node","col_profile","best_prefill","best_decode","runs"];
-  let h=head+(BENCH_HIST.comparable===false?`<div class="sub">${esc(benchMsg("bench.not_comparable",BENCH_HIST))}</div>`:"")
-    +`<table><tr>${cols.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
+  let h=head+`<table><tr>${cols.map(c=>`<th>${esc(t("bench."+c))}</th>`).join("")}</tr>`;
   for(const r of rows) h+=`<tr><td>${benchLabelH(r.node_id)}</td><td>${esc(r.profile)}</td>`
     +`<td class="best">${r.best_prefill_tok_s!=null?n(r.best_prefill_tok_s,1):"–"}</td>`
     +`<td class="best">${r.best_decode_tok_s!=null?n(r.best_decode_tok_s,1):"–"}</td>`
@@ -783,8 +788,133 @@ async function runBenchAll(){
   await Promise.all([...groups.values()].map(async ids=>{for(const id of ids) await benchRunNode(id,"");}));
   await loadBenchList(true);
 }
+// ---- std-v1 suite (S2): run button per node, progress, comparison table nodes x tests ----
+// One read per tab open plus the status of the runs this page started, read on the existing poll loop (tick
+// calls suitePoll) - no own timer, so the hidden-tab pause still holds. Node ids, test names and every reason
+// are server data: everything goes through esc(), and a text that can carry a host through scrub(), like the
+// other bench texts.
+const SUITE_ORDER=["ttft_short","tg128","tool_json","conc1","conc4","pp512","pp4k","cache_reuse","think",
+  "tg128_d16k","pp32k","tg128_d64k"];            // the order the suite runs them in (cheapest first)
+const SUITE_BUDGETS=[300,900,1800];              // 5 / 15 / 30 min - the same clamp as the route
+let SUITE_CMP=null, SUITE_REQ=0, SUITE_STATUS_REQ=0;
+let SUITE_BUDGET=SUITE_BUDGETS.includes(+localStorage.getItem("cd_suite_budget"))?+localStorage.getItem("cd_suite_budget"):300;
+const SUITE_RUNNING=new Set();                   // node ids with a suite started from this page
+const SUITE_STATUS=new Map();                    // node id -> the status route's last answer
+const suiteKey=k=>(I18N.dict[k]??I18N.fallback[k])!=null;
+
+async function loadSuiteCompare(){
+  const req=++SUITE_REQ;
+  try{
+    const r=await fetch(`api/bench/suite/compare?range=${encodeURIComponent(BENCH_RANGE)}`,{cache:"no-store"});
+    if(r.status===401){location.href="login";return;}
+    const d=await r.json();
+    if(req!==SUITE_REQ) return;                  // a newer read owns the table
+    SUITE_CMP=d;
+  }catch(e){if(req!==SUITE_REQ)return;SUITE_CMP=null;}
+  renderBenchSuite();
+}
+// The runs this page started, one status read per running node on the existing tick. The poll loop stays the
+// only timer, so a hidden tab still pauses and the suite page does not poll behind it.
+async function suitePoll(){
+  if(!SUITE_RUNNING.size) return;
+  const req=++SUITE_STATUS_REQ;
+  for(const node of [...SUITE_RUNNING]){
+    try{
+      const r=await fetch(`api/bench/suite/status?node=${encodeURIComponent(node)}`,{cache:"no-store"});
+      if(r.status===401){location.href="login";return;}
+      const d=await r.json();
+      if(req!==SUITE_STATUS_REQ) return;
+      SUITE_STATUS.set(node,d);
+      if(!d.running){                            // finished, or refused before the first test
+        SUITE_RUNNING.delete(node);
+        const parts=[];
+        if(d.stored&&d.stored.written!=null) parts.push(t("suite.run_done",{n:d.stored.written}));
+        if(Array.isArray(d.errors)&&d.errors.length) parts.push(d.errors.map(x=>scrub(x)).join(", "));
+        else if(d.message_key&&suiteKey(d.message_key)) parts.push(tS(d.message_key));
+        if(d.error) parts.push(scrub(d.error));
+        if(parts.length) benchStatus(node,parts.join(" – "));
+        loadSuiteCompare();                      // the table shows the stored rows now
+      }
+    }catch(e){if(req!==SUITE_STATUS_REQ)return;}
+  }
+  renderBenchSuite();
+}
+// One cell of the nodes x tests table. A test with no number shows its reason instead of an empty cell, and a
+// budget skip shows the projected time, because that is what tells the reader why nothing is there.
+function suiteCell(r){
+  if(!r) return "<td>–</td>";
+  const ex=r.extra||{};
+  if(r.status!=="ok"){
+    const k="suite.reason_"+r.reason;
+    const why=suiteKey(k)?t(k,k==="suite.reason_budget"?{s:n(ex.projected_s??0,0)}:{})
+      :/^bench\.[a-z_]+$/.test(r.reason||"")?t(r.reason):scrub(r.reason||"");
+    const pr=!suiteKey(k)&&ex.projected_s!=null?` <span class="sub">${esc(t("suite.projected",{s:n(ex.projected_s,0)}))}</span>`:"";
+    return `<td><span class="sub">${esc(t("suite.status_"+r.status))}</span>${why?` <span class="sub">${esc(why)}</span>`:""}${pr}</td>`;
+  }
+  const marks=[];
+  // from_stable false means the newest run of this test was not stable: the number is shown, but not as a
+  // comparable value, so the cv stays visible next to it
+  if(r.from_stable===false&&r.cv!=null) marks.push(`<span class="sub" title="${esc(t("suite.unstable",{cv:n(r.cv,2)}))}">⚠ ${n(r.cv,2)}</span>`);
+  if(ex.thinking_not_disabled) marks.push(`<span class="sub" title="${esc(t("suite.thinking"))}">⚑</span>`);
+  if(ex.valid===false) marks.push(`<span class="sub" style="color:var(--bad)" title="${esc(t("suite.json_invalid"))}">✗</span>`);
+  if(r.tok_per_w!=null) marks.push(`<span class="sub">${n(r.tok_per_w,2)}</span>`);
+  else if(r.unit==="tok/s"&&r.power_reason) marks.push(`<span class="sub" title="${esc(t("suite.power_none")+" ("+r.power_reason+")")}">⌁</span>`);
+  return `<td>${esc(r.median!=null?n(r.median,r.median<1?3:1):"–")}${marks.length?` ${marks.join(" ")}`:""}</td>`;
+}
+function renderBenchSuite(){
+  const el=$("#benchSuite"); if(!el) return;
+  const head=`<div class="sec">${esc(t("suite.title"))} <span class="scope">${esc(t("suite.note"))}</span></div>`;
+  const bar=`<div class="bench-bar"><span class="scope" title="${esc(t("suite.budget_title"))}">${esc(t("suite.budget"))}</span>`
+    +SUITE_BUDGETS.map(b=>`<button class="${b===SUITE_BUDGET?"on":""}" data-suite-budget="${b}">${esc(t(b===300?"suite.budget_min":b===900?"suite.budget_mid":"suite.budget_max"))}</button>`).join("")+"</div>";
+  const rows=(SUITE_CMP&&Array.isArray(SUITE_CMP.rows))?SUITE_CMP.rows:[];
+  const nodes=[...new Set([...benchNodes(),...rows.map(r=>r.node_id)])].sort();
+  if(!nodes.length){el.innerHTML=head+bar+`<div class="sub">${esc(t("suite.no_node"))}</div>`;return;}
+  const byNode=new Map();
+  for(const r of rows){if(!byNode.has(r.node_id))byNode.set(r.node_id,new Map());byNode.get(r.node_id).set(r.test,r);}
+  // columns in the order the suite runs them; a test the store has but the order does not list comes after
+  const tests=[...new Set([...SUITE_ORDER,...rows.map(r=>r.test)])];
+  const unitOf=x=>{const r=rows.find(y=>y.test===x);return r&&r.unit?` <span class="scope">${esc(r.unit)}</span>`:"";};
+  let h=head+bar+`<table><tr><th>${esc(t("bench.col_node"))}</th><th>${esc(t("suite.col_miner"))}</th>`
+    +tests.map(x=>`<th>${esc(x)}${unitOf(x)}</th>`).join("")+"</tr>";
+  for(const node of nodes){
+    const run=SUITE_RUNNING.has(node), p=(SUITE_STATUS.get(node)||{}).progress;
+    const miner=(rows.find(r=>r.node_id===node)||{}).miner;
+    // The miner state is the condition the numbers of this node were measured under, so it stays in its own
+    // column next to the node - not inside a cell of a test, where it would read as a measurement.
+    h+=`<tr><td>${benchLabelH(node)}`
+      +`<button data-suite-node="${esc(node)}"${run?" disabled":""} title="${esc(t("suite.run_title"))}">${esc(t(run?"suite.running":"suite.run"))}</button>`
+      +(p?` <span class="sub">${esc(t("suite.progress",{test:p.test??"",index:n(p.index),total:n(p.total)}))}</span>`:"")
+      +`</td><td>${esc(t("suite.miner_"+(miner||"none")))}</td>`
+      +tests.map(x=>suiteCell((byNode.get(node)||new Map()).get(x))).join("")+"</tr>";
+  }
+  el.innerHTML=h+"</table>";
+}
+// POST, no confirm beyond the one here: the run is minutes long, so the request is the deliberate step.
+async function runSuite(node){
+  if(SUITE_RUNNING.has(node)) return;
+  if(!confirm(t("suite.confirm",{node:benchLabel(node),budget:Math.round(SUITE_BUDGET/60)}))) return;
+  SUITE_RUNNING.add(node); SUITE_STATUS.delete(node); renderBenchSuite();
+  try{
+    const r=await fetch(`api/bench/suite?node=${encodeURIComponent(node)}&budget=${SUITE_BUDGET}`,
+      {cache:"no-store",method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    if(r.status===401){location.href="login";return;}
+    const d=await r.json().catch(()=>({}));
+    if(!d.ok){
+      SUITE_RUNNING.delete(node);
+      const parts=[];
+      if(Array.isArray(d.errors)&&d.errors.length) parts.push(d.errors.map(x=>scrub(x)).join(", "));
+      else if(d.message_key&&suiteKey(d.message_key)) parts.push(tS(d.message_key));
+      benchStatus(node,parts.join(" – ")||("HTTP "+r.status));
+    }else benchStatus(node,t("suite.running"));
+  }catch(e){SUITE_RUNNING.delete(node);benchStatus(node,t("suite.failed",{e:scrub(e.message||e)}));}
+  renderBenchSuite();
+}
 // Delegation on the card (it is re-rendered), like F1: no inline handler strings
 $("#bench").addEventListener("click",e=>{
+  const sb=e.target.closest("button[data-suite-budget]");
+  if(sb){SUITE_BUDGET=+sb.dataset.suiteBudget;try{localStorage.setItem("cd_suite_budget",SUITE_BUDGET)}catch(e){};return renderBenchSuite();}
+  const sn=e.target.closest("button[data-suite-node]");
+  if(sn) return runSuite(sn.dataset.suiteNode);
   const rb=e.target.closest("button[data-range]");
   if(rb) return setBenchRange(rb.dataset.range);
   const sh=e.target.closest("#benchCmp th[data-sort]");
@@ -985,6 +1115,8 @@ async function tick(){
     const r=await fetch("api/all",{cache:"no-store"}); if(r.status===401){location.href="login";return;} const d=await r.json();
     if(run!==tickRun)return;                 // superseded: the newer tick owns LAST and the view
     LAST=d; render();
+    // The suite progress rides on this existing poll loop: no own timer, so the hidden-tab pause still holds.
+    if(SUITE_RUNNING.size&&!document.hidden) suitePoll();
     $("#upd").textContent=t("hdr.updated",{time:new Date(d.time*1000).toLocaleTimeString(I18N.locale)}); fails=0;
   }catch(e){ $("#upd").textContent=t("hdr.unreachable",{n:++fails}); }
   if(run!==tickRun)return;                 // superseded (fetch threw): the newer tick schedules itself

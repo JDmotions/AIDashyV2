@@ -12,6 +12,7 @@ Tables:
   rollups (level, bucket, node_id, key, n, avg, vmin, vmax, p95)  minute / hour / day, built on write
   bench_runs (B1, see bench.py)                                    one row per benchmark run
   bench_best (B1)                                                  best per node+profile, never pruned
+  suite_results (S2, see suite.py)                                 one row per (run_id, test) of the std-v1 suite
 
 B1 (bench): benchmark runs are not telemetry samples. They get their own tables and are never written
 into samples or the rollups, so a benchmark run cannot move a rollup, a health state or an alert. The
@@ -63,6 +64,8 @@ DB path: CD_HISTORY_DB, else <this folder>/history.db. server.py points it at th
 test run with --config writes there and not into the repo.
 """
 import contextlib
+import hashlib
+import json
 import math
 import os
 import sqlite3
@@ -182,6 +185,10 @@ CREATE TABLE IF NOT EXISTS bench_best (
     PRIMARY KEY (node_id, profile)
 ) WITHOUT ROWID;
 """
+
+# S2 (std-v1): the suite table lives in the S2 block at the end of this file (rule: every S2 name of store.py
+# is one contiguous section after stats(), so the schema constants are defined there too). _ensure_schema
+# resolves SUITE_SCHEMA and SUITE_COLUMNS at call time, which is after the module has finished loading.
 
 
 def init(path=None, **opts):
@@ -314,8 +321,10 @@ def _ensure_schema(c):
     """Create what is missing, then add the percentile column to a table that is already there.
     PRAGMA table_info is the check, because CREATE TABLE IF NOT EXISTS cannot change an existing
     table; the column is nullable, so old rows read as NULL and the old file stays usable.
-    The same rule is applied to the B1 bench tables: an existing DB that was created before bench.py
-    gets its tables and any missing column through ALTER TABLE, never through a rebuild."""
+    The same rule is applied to the B1 bench tables and the S2 suite table: an existing DB that was
+    created before bench.py gets its tables and any missing column through ALTER TABLE, never through
+    a rebuild. A DB created before the two added suite columns (miner, power_reason) is covered by the
+    same loop, so an old file does not need a migration script."""
     c.executescript(SCHEMA)
     # The check is the actual structure of the table, not the CREATE statement: an old file still has
     # UNIQUE (ts, node_id, key) and would keep collapsing a burst to one sample per second.
@@ -324,7 +333,8 @@ def _ensure_schema(c):
     if "p95" not in {r[1] for r in c.execute("PRAGMA table_info(rollups)")}:
         c.execute("ALTER TABLE rollups ADD COLUMN p95 REAL")
     c.executescript(BENCH_SCHEMA)
-    for table, cols in BENCH_COLUMNS.items():
+    c.executescript(SUITE_SCHEMA)
+    for table, cols in dict(BENCH_COLUMNS, **SUITE_COLUMNS).items():
         have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}   # table name from the module, never user input
         for col in cols:
             if col not in have:
@@ -491,12 +501,16 @@ def _prune(c, now=None):
     """Delete under the already held lock: raw rows older than raw_retention_s, rollups older than
     retention_s. The bench tables are a separate namespace: the raw runs age out under the same retention
     as the rollups, but bench_best is never deleted here - a best value is the reference a series is
-    compared against months later, when the runs that produced it are long gone."""
+    compared against months later, when the runs that produced it are long gone. The suite table ages out
+    under the same retention as the rollups (spec: "Retention like bench_runs"); there is no separate
+    suite-best table, so the newest stable row inside the window is the reference - once the window is
+    pruned the comparison starts from the runs that are still stored."""
     now = int(now or time.time())
     raw = c.execute("DELETE FROM samples WHERE ts < ?", (now - _opts["raw_retention_s"],)).rowcount
     roll = c.execute("DELETE FROM rollups WHERE bucket < ?", (now - _opts["retention_s"],)).rowcount
     bench = c.execute("DELETE FROM bench_runs WHERE ts < ?", (now - _opts["retention_s"],)).rowcount
-    return {"raw": raw, "rollups": roll, "bench": bench}
+    suite = c.execute("DELETE FROM suite_results WHERE ts < ?", (now - _opts["retention_s"],)).rowcount
+    return {"raw": raw, "rollups": roll, "bench": bench, "suite": suite}
 
 
 def prune(c=None, now=None):
@@ -639,6 +653,8 @@ def options():
 
 
 # ---------------------------------------------------------------- B1: benchmark storage
+# The S2 suite functions are further down, after stats(): every S2 name sits inside the S2 block, so the
+# file order is the block order (B1 reads, then stats, then S2) and no S2 definition is placed in B1's area.
 BENCH_COND_KEYS = ("prompt_hash", "max_tokens", "temperature")
 
 
@@ -661,7 +677,7 @@ def _best_row(c, node_id, profile):
     return row
 
 
-def record_run(run, now=None):
+def record_run(run, now=None, replace_stale=False):
     """Write one benchmark run to bench_runs. This is not a telemetry sample: nothing here touches
     samples or the rollups, so a benchmark cannot move a health state or fire an alert.
 
@@ -673,6 +689,10 @@ def record_run(run, now=None):
     The best columns are MAX() over COALESCE because a run can measure one side and not the other (a
     non-streamed engine has no phase split); without COALESCE SQLite's two-argument MAX returns NULL when
     either side is NULL and would erase the stored best. Runs count only comparable runs.
+    replace_stale: the caller is the benchmark of the running code, so the run's conditions ARE today's
+    conditions. A stored best under other conditions is then an outdated series (old prompt set or an older
+    measurement method) and is replaced by a new series instead of refusing every new run for good - without
+    this, a method change froze the best at the old method's numbers forever. Default False keeps the refusal.
     Returns {written, comparable, best, message_key}.
     """
     node_id, profile = str(run.get("node_id") or ""), str(run.get("profile") or "")
@@ -690,6 +710,10 @@ def record_run(run, now=None):
              int(run.get("tokens") or 0), _num(run.get("wall_s")),
              1 if run.get("ok") else 0, str(run.get("error") or ""))).rowcount
         stored = _best_row(c, node_id, profile)
+        if stored and _conditions(stored) != cnd and replace_stale:
+            c.execute("DELETE FROM bench_best WHERE node_id=? AND profile=?", (node_id, profile))
+            out["message_key"] = "bench.series_replaced"
+            stored = None
         if stored and _conditions(stored) != cnd:
             out["comparable"] = False
             out["best"] = stored
@@ -840,9 +864,266 @@ def stats(now=None):
         bench_rows_n = c.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0]
         bench_best_n = c.execute("SELECT COUNT(*) FROM bench_best").fetchone()[0]
         bench_cols = {t: [r[1] for r in c.execute(f"PRAGMA table_info({t})")] for t in BENCH_COLUMNS}
+        # S2: the suite table is a separate namespace; its actual columns are reported the same way, so a
+        # verification run can see whether an old DB file got the two added columns through ALTER.
+        suite_rows_n = c.execute("SELECT COUNT(*) FROM suite_results").fetchone()[0]
+        suite_cols = {t: [r[1] for r in c.execute(f"PRAGMA table_info({t})")] for t in SUITE_COLUMNS}
     return {"db": str(DB_PATH), "raw": raw, "rollups": roll, "by_level": by_level,
             "rollup_columns": cols, "opts": dict(_opts),
-            "bench_runs": bench_rows_n, "bench_best": bench_best_n, "bench_columns": bench_cols}
+            "bench_runs": bench_rows_n, "bench_best": bench_best_n, "bench_columns": bench_cols,
+            "suite_results": suite_rows_n, "suite_columns": suite_cols}
+
+
+# -------------------------------------------------- S2: std-v1 suite storage (measurement in suite.py)
+# One row per (run_id, test) of one suite run. Like the bench tables this is not telemetry: nothing here is
+# written by record() and nothing here is read by health.py, so a suite run cannot move a rollup, a health
+# state or an alert. Retention is the same as bench_runs (see _prune); there is no suite "best" table, so
+# the reference a comparison shows is the newest qualifying stored run, not a value that survives its own
+# pruning. This whole section is the S2 block: every S2 name of store.py is here, after stats().
+
+# Two columns are an addition to the documented column list, both needed by the read path: `miner` records
+# the miner state the run was measured under (paused / running / none) - without it the comparison could not
+# say what conditions a number was taken in; `power_reason` carries the reason for a NULL power instead of a
+# filled-in value, so "nothing was measured here" stays visible as a reason and not as a number.
+SUITE_COLUMNS = {
+    "suite_results": ["id", "ts", "run_id", "node_id", "suite", "suite_hash", "test", "status", "reason",
+                      "median", "p95", "cv", "stable", "runs", "n_failed", "unit", "better", "extra_json",
+                      "power_w", "tok_per_w", "power_reason", "miner"],
+}
+
+# Reasons a stored power can be NULL. They are recorded at write time, not recomputed at read time, because
+# the value is either measured from the samples or it is not - the reader has to see which of the two it is
+# looking at, and a NULL without a reason is not an answer.
+POWER_NO_SAMPLES = "no_samples"       # no raw sample of the power key inside the test window
+POWER_NO_GPU_DATA = "no_gpu_data"     # samples exist, but this node reports no GPU metric
+POWER_LIVE = "live_collect"           # the value came from the live collect, not from stored samples
+POWER_NO_SOURCE = "no_source"         # the caller supplied nothing for this test
+GPU_POWER_KEY = "gpu_power"           # the samples key that carries the host GPU power
+
+SUITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS suite_results (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    suite TEXT NOT NULL,
+    suite_hash TEXT NOT NULL,
+    test TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    median REAL,
+    p95 REAL,
+    cv REAL,
+    stable INTEGER,
+    runs INTEGER,
+    n_failed INTEGER,
+    unit TEXT,
+    better TEXT,
+    extra_json TEXT,
+    power_w REAL,
+    tok_per_w REAL,
+    power_reason TEXT,
+    miner TEXT,
+    -- run_id is derived from node_id + started (see _suite_run_id), so the same suite run written twice is
+    -- the same run. Without this UNIQUE the "INSERT OR IGNORE" in record_suite is not a dedup at all:
+    -- rowcount would always be 1 and a re-recorded run would double every test row.
+    UNIQUE (run_id, test)
+);
+CREATE INDEX IF NOT EXISTS ix_suite_node_ts ON suite_results (node_id, ts);
+CREATE INDEX IF NOT EXISTS ix_suite_hash_ts ON suite_results (suite_hash, ts);
+"""
+
+
+def _suite_run_id(result):
+    """Stable id of one suite run: sha256 over node_id + started, 16 hex. Derived from the data, not from a
+    counter, so a caller that records the same result twice hits the same key and the UNIQUE dedup works."""
+    raw = f"{result.get('node_id')}|{result.get('started')}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _power_value(power, test):
+    """(value, reason) for one test from what the caller measured. `power` is either a callable
+    power(test_dict) -> (value, reason) or a dict keyed by the test name whose value is a number or a
+    (value, reason) pair. A value that is not a storable number becomes NULL with its reason: nothing here
+    estimates a power or fills a gap with 0, and a NULL with no reason says the caller supplied nothing."""
+    if callable(power):
+        v = power(test)
+    elif isinstance(power, dict):
+        v = power.get(str(test.get("test") or ""))
+    else:
+        v = None
+    if isinstance(v, (tuple, list)) and len(v) == 2:
+        val, reason = v[0], v[1]
+    else:
+        val, reason = v, None
+    n = _num(val)
+    if n is None:
+        return None, str(reason or POWER_NO_SOURCE)
+    return n, (str(reason) if reason else None)
+
+
+def _extra_obj(text):
+    """extra_json back into a dict, or {} when the stored text is not a JSON object. A row written by an
+    older version cannot make the comparison read fail; the reader then sees an empty extra instead of a
+    crash, and the number columns are still there."""
+    try:
+        v = json.loads(text or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def record_suite(result, power=None):
+    """Write one suite run: one row per test of the run_suite result, under the shape the seam documents.
+    This is not a telemetry sample - nothing here touches samples or the rollups, so a suite run cannot move
+    a health state or fire an alert.
+
+    `power` is the per-test GPU power the caller measured (see _power_value): the average power of the host
+    inside that test's own window, from the raw samples, or the live collect when no sample is stored.
+    tok_per_w is median / power for a tok/s test and NULL for every other unit, because a latency or a ratio
+    is not a rate per watt. `miner` is not part of run_suite's shape: the caller puts the state the run was
+    measured under into the result before recording it, and a run recorded without it stores NULL rather than
+    assuming "none".
+
+    Returns {run_id, written, rows}. written counts the rows actually inserted, so a re-recorded run reports
+    0 and the caller can tell a duplicate from new data - that is what the UNIQUE in the schema makes real.
+    The values are stored as they came from run_suite: the median is not recomputed here.
+    """
+    node_id = str(result.get("node_id") or "")
+    suite = str(result.get("suite") or "")
+    sh = str(result.get("suite_hash") or "")
+    if not node_id or not suite or not sh:
+        return {"run_id": None, "written": 0, "rows": [], "message_key": "bench.no_data"}
+    if result.get("started") is None:
+        # run_id is node_id + started: a fallback time would give every start-less result the same id within a
+        # second, and the UNIQUE dedup would drop the second run silently. No start time, no record.
+        return {"run_id": None, "written": 0, "rows": [], "message_key": "bench.no_data"}
+    run_id = _suite_run_id(result)
+    ts = int(result["started"])
+    cols = [c for c in SUITE_COLUMNS["suite_results"] if c != "id"]
+    out = {"run_id": run_id, "written": 0, "rows": [], "message_key": None}
+    with _db() as c:
+        for test in result.get("tests") or []:
+            name = str(test.get("test") or "")
+            if not name:
+                continue
+            pw, reason = _power_value(power, test)
+            med = _num(test.get("median"))
+            row = {
+                "ts": ts, "run_id": run_id, "node_id": node_id, "suite": suite, "suite_hash": sh,
+                "test": name, "status": str(test.get("status") or ""),
+                "reason": str(test.get("reason")) if test.get("reason") is not None else None,
+                "median": med, "p95": _num(test.get("p95")), "cv": _num(test.get("cv")),
+                "stable": _num(test.get("stable")),          # bool becomes 1/0 through _num, None stays None
+                "runs": int(test.get("runs") or 0), "n_failed": int(test.get("n_failed") or 0),
+                "unit": str(test.get("unit") or ""), "better": str(test.get("better") or ""),
+                "extra_json": json.dumps(test.get("extra") or {}, ensure_ascii=False),
+                "power_w": pw,
+                "power_reason": None if pw is not None else reason,
+                # only a rate per watt is meaningful: a latency (s) or a ratio divided by watts is an invented number
+                "tok_per_w": (med / pw) if med is not None and pw and test.get("unit") == "tok/s" else None,
+                "miner": str(result.get("miner") or "") or None,
+            }
+            out["rows"].append(row)
+            out["written"] += c.execute(
+                "INSERT OR IGNORE INTO suite_results (" + ", ".join(cols) + ") VALUES (" +
+                ", ".join("?" * len(cols)) + ")", tuple(row[k] for k in cols)).rowcount
+    return out
+
+
+def power_average(node_id, start, end, key=GPU_POWER_KEY):
+    """(average, n_key_rows, n_any_rows) of one key's raw samples inside the half-open window [start, end) -
+    the same window rule as points_between(). Raw rows only: a rollup average cannot be attributed to one test,
+    so the power of a test is read from the samples of that test's own window.
+
+    The three counts are what makes the reason honest. n_key_rows counts rows of THIS key, n_any_rows counts
+    every row of that node in the window: "no rows at all" and "rows that report no GPU metric" are different
+    states (a third-party adapter reports no GPU data), and both must be stored as a reason instead of being
+    filled with an estimate. The caller reads (value, n_key, n_any) and writes NULL plus the reason when the
+    value is None.
+    The upper bound is clamped to the wall clock (+1 s, the bound is open) exactly like points(): the sampler
+    writes with the round-start clock, so a bucket can be ahead of the query clock and must not be read as
+    part of a test that already finished."""
+    start, end = int(start), int(end)
+    if end < start:
+        return None, 0, 0
+    end = min(end, int(time.time()) + 1)
+    with _db() as c:
+        rows = c.execute("SELECT key, value FROM samples WHERE node_id=? AND ts>=? AND ts<?",
+                         (str(node_id or ""), start, end)).fetchall()
+    vals = [_num(r[1]) for r in rows if r[0] == key and _num(r[1]) is not None]
+    if not vals:
+        return None, 0, len(rows)
+    return sum(vals) / len(vals), len(vals), len(rows)
+
+
+def suite_compare(window_s=None, suite_hash=None, limit=200, now=None):
+    """One row per (node, test) inside the window. The value shown is the newest row that is status "ok" AND
+    stable, because stability is what makes a median comparable - an unstable run must not become the number
+    the table compares by. When the window has no stable run for a test, the newest ok row is used and
+    from_stable is False, so the caller shows the cv marker instead of treating the value as comparable. When
+    the window has only skipped or refused rows, the newest of them is returned with its reason: a test that
+    was skipped for ctx or budget has no number, and the reader must see the reason instead of an empty cell.
+
+    `runs` counts the stored suite runs of this (node, test) inside the window; `test_runs` is the number of
+    measured runs inside the chosen row (5, or 3 for a deep-context test), so the two counts are not mixed up.
+    `n_failed` is summed over the window, so an engine with failing runs stays visible instead of vanishing.
+    Nothing here averages across runs: the stored median of one run is the measurement the suite made.
+    `extra` is the parsed extra_json so the reader sees projected_s, thinking_not_disabled and valid without
+    parsing JSON in the route. Every value is a bound parameter, the same rule as the history query."""
+    now = min(int(now or time.time()), int(time.time()))
+    sql = "SELECT " + ", ".join(SUITE_COLUMNS["suite_results"]) + " FROM suite_results"
+    args, where = [], []
+    if window_s:
+        where.append("ts>=? AND ts<=?")
+        args += [now - int(window_s), now]
+    if suite_hash:
+        where.append("suite_hash=?")
+        args.append(str(suite_hash))
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY ts, id LIMIT ?"
+    args.append(int(limit or 200) * 200)   # bound: rows, not groups, so a window cannot read without a cap
+    with _db() as c:
+        rows = [dict(zip(SUITE_COLUMNS["suite_results"], r)) for r in c.execute(sql, args).fetchall()]
+    groups = {}
+    for r in rows:
+        g = groups.setdefault((r["node_id"], r["test"]), {"rows": 0, "n_failed": 0, "last_ts": 0,
+                                                          "any": None, "ok": None, "stable": None})
+        g["rows"] += 1
+        g["n_failed"] += int(r.get("n_failed") or 0)
+        g["last_ts"] = max(g["last_ts"], int(r.get("ts") or 0))
+        # rows arrive oldest first, so the last assignment is the newest row of each class
+        g["any"] = r
+        if r.get("status") == "ok":
+            g["ok"] = r
+            if r.get("stable"):
+                g["stable"] = r
+    out = []
+    for (node, test), g in groups.items():
+        chosen = g["stable"] or g["ok"] or g["any"]
+        out.append({"node_id": node, "test": test, "suite": chosen.get("suite"),
+                    "suite_hash": chosen.get("suite_hash"), "unit": chosen.get("unit"),
+                    "better": chosen.get("better"), "status": chosen.get("status"),
+                    "reason": chosen.get("reason"), "median": chosen.get("median"),
+                    "p95": chosen.get("p95"), "cv": chosen.get("cv"), "stable": chosen.get("stable"),
+                    "runs": g["rows"], "n_failed": g["n_failed"], "test_runs": int(chosen.get("runs") or 0),
+                    "last_ts": g["last_ts"], "miner": chosen.get("miner"),
+                    "power_w": chosen.get("power_w"), "power_reason": chosen.get("power_reason"),
+                    "tok_per_w": chosen.get("tok_per_w"), "extra": _extra_obj(chosen.get("extra_json")),
+                    "from_stable": g["stable"] is chosen})
+    out.sort(key=lambda r: (r["node_id"], r["test"]))
+    return out[:int(limit)]
+
+
+def suite_nodes(limit=200):
+    """Node ids that have stored suite results (newest first). Kept apart from store.nodes() (telemetry) and
+    store.bench_nodes() (bench runs): a node with suite rows but no samples is a suite node, and the suite
+    table must not read the other two lists."""
+    with _db() as c:
+        rows = c.execute("SELECT node_id, MAX(ts) AS m FROM suite_results GROUP BY node_id "
+                         "ORDER BY m DESC LIMIT ?", (int(limit),)).fetchall()
+    return [r[0] for r in rows]
 
 
 def close():

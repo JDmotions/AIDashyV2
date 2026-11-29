@@ -233,6 +233,22 @@ try:
 except Exception:
     globals()["bench"] = None
 
+# S2 (suite.py): the std-v1 measurement, loaded by path exactly like bench.py and gate.py, so a missing or
+# broken suite.py cannot break the request path. suite.py stores nothing and controls nothing: server.py is
+# the runner and the only writer of the suite table. When it is missing the suite routes answer their reason
+# instead of measuring.
+try:
+    _suespec = _ilu.spec_from_file_location("suite", ROOT / "suite.py")
+    globals()["suite"] = _ilu.module_from_spec(_suespec)
+    _suespec.loader.exec_module(globals()["suite"])
+    # One bench instance only: suite.py's own `import bench` would load a second copy of bench.py (this file loads
+    # bench.py by path, not through sys.modules). Two copies split the seam - a fake or a setting applied to one is
+    # invisible to the other (that made the suite tests call the real network and hang).
+    if globals().get("bench") is not None:
+        globals()["suite"].bench = globals()["bench"]
+except Exception:
+    globals()["suite"] = None
+
 # wallet.py: balance of the configured miner address and its fiat value, loaded by path like bench.py, so a
 # missing or broken wallet.py cannot break the request path.
 try:
@@ -989,6 +1005,48 @@ BENCH_LOCK = threading.Lock()   # short mutex around BENCH_ACTIVE only - never h
 BENCH_ACTIVE = {}
 
 
+def bench_current(rows):
+    """Keep only rows measured under today's conditions (prompt set, concurrency, measurement method). The best
+    values already compare against today's conditions; the comparison view must too, otherwise a series of an
+    old method (method 1: thinking counted into TTFT, decode inflated) stands next to the new one."""
+    if bench is None:
+        return rows
+    cur = {}
+    out = []
+    for r in rows:
+        prof = r.get("profile")
+        if prof not in cur:
+            try:
+                cur[prof] = bench.prompt_hash(prof)
+            except Exception:
+                cur[prof] = None
+        if r.get("prompt_hash") == cur[prof]:
+            out.append(r)
+    return out
+
+
+def bench_best_current(best):
+    """Keep only best rows of today's conditions. store.bench_best marks a single row as not comparable, but with
+    several profiles of one node it returned comparable=True and old-method bests appeared next to today's runs
+    (Opus final pass). Checked per row against the prompt hash of that row's profile."""
+    if bench is None or not isinstance(best, dict):
+        return best
+    rows = best.get("rows") or []
+    keep = []
+    for r in rows:
+        try:
+            if r.get("prompt_hash") == bench.prompt_hash(r.get("profile")):
+                keep.append(r)
+        except Exception:
+            pass
+    out = dict(best, rows=keep)
+    if rows and not keep:
+        out.update(comparable=False, message_key="bench.not_comparable")
+    elif keep:
+        out.update(comparable=True)
+    return out
+
+
 def bench_host(node_id):
     """Host part of a node id (service@host:port) - the slot key: one run per host at a time."""
     return str(node_id).split("@", 1)[-1].rsplit(":", 1)[0]
@@ -1145,8 +1203,10 @@ def bench_run(node_id, profile, max_runs=None):
             if run.get("refused"):
                 refused.append(run)
                 continue
-            out = store.record_run(run)
+            out = store.record_run(run, replace_stale=True)   # a run of this code carries today's conditions
             stored.append({**run, "stored": out["best"]})
+            if out.get("message_key") == "bench.series_replaced":
+                res["message_key"] = "bench.series_replaced"
             if not out["comparable"]:
                 res["message_key"] = "bench.not_comparable"
                 res["not_comparable"] = {"stored": out["best"].get("conditions"),
@@ -1204,6 +1264,378 @@ def bench_csv(rows, columns):
         w.writerow(["" if r.get(c) is None else str(r.get(c)) for c in columns])
     return buf.getvalue()
 
+
+# -------------------------------------------------- S2: std-v1 suite runs (measurement lives in suite.py)
+# suite.py measures; this section is the runner and the writer, the same split as bench.py in B1. The claim
+# rules are bench_run's: one run per host at a time, so a suite run and a plain benchmark cannot overlap on
+# the same machine (they share the GPU, and a run next to another run measures the neighbour). The request
+# answers 202 and the run continues in a background thread, so every shared job dict is only touched under
+# SUITE_LOCK and every reader copies what it returns out of the lock - a job dict the run thread is mutating
+# is never serialised while it is being mutated.
+SUITE_LOCK = threading.Lock()
+SUITE_JOBS = {}     # job id -> job dict. A map that holds state over time needs a bound: finished jobs are
+                    # dropped from the oldest end (suite_prune_jobs), a running job is never dropped.
+SUITE_MAX_JOBS = 40
+SUITE_MINER_WAIT_S = 30      # gate ON: how long to wait for the gate's own pause before running anyway
+SUITE_BUDGET_DEFAULT, SUITE_BUDGET_MIN, SUITE_BUDGET_MAX = 300, 60, 1800
+
+
+def suite_flag(v):
+    """A request flag: the extended flag is a query parameter, so only an explicit true counts. An empty
+    value is not an error, it is "not set" (the core set), and "0" stays false."""
+    return str(v if v is not None else "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def suite_budget(q, body=None):
+    """Time budget of a request in seconds, clamped to 60..1800, default 300. A missing or unparseable value
+    falls back to the default instead of being trusted (the same rule as bench_cfg() against a hand-set
+    value); a value outside the range is clamped, not silently accepted - this is the number the measurement
+    will stop at, so an out-of-range budget must not decide the run.
+    Both places are read: the route documents the query form, and the JSON body form is what the page sends."""
+    raw = (body or {}).get("budget")
+    if raw is None:
+        raw = query_params(q).get("budget") if q else None
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return SUITE_BUDGET_DEFAULT
+    return min(SUITE_BUDGET_MAX, max(SUITE_BUDGET_MIN, v))
+
+
+def suite_test_names(extended):
+    """The tests a request runs: core only, or core plus extended. For core the answer is None, so suite.py's
+    own default decides - this reader does not know the shape of the definition table and does not guess it.
+    For extended the names come from suite.TESTS in the order suite.py defines them, keeping entries whose `set`
+    is core or extended. If the shape is neither a dict of definitions nor a list of definition dicts, the
+    answer is None and the run stays on the core set instead of inventing an order - the response then says the
+    extended request could not be resolved. Nothing is invented here.
+    A request that asks for extended and gets None is not silently narrowed: the caller keeps the flag and the
+    status payload reports what was actually run."""
+    if suite is None or not extended:
+        return None
+    defs = getattr(suite, "TESTS", None)
+    if isinstance(defs, dict):
+        names = [k for k, d in defs.items() if isinstance(d, dict) and d.get("set") in ("core", "extended")]
+    elif isinstance(defs, list):
+        names = [d.get("test") for d in defs if isinstance(d, dict) and d.get("set") in ("core", "extended")]
+    else:
+        return None
+    return names or None
+
+
+def suite_hash_now():
+    """Today's suite_hash, through suite.py: the definitions live there, so the store filter and the client
+    read the same hash the measurement produces. None when suite.py is missing or the hash cannot be built -
+    the read route then answers its reason instead of returning rows of an unknown hash."""
+    if suite is None:
+        return None
+    try:
+        return suite.suite_hash(suite.TESTS)
+    except Exception as ex:
+        log_error(f"suite_hash: {type(ex).__name__}: {ex}")
+        return None
+
+
+def suite_prune_jobs():
+    """Bound for the job map, called on every new run: drop the oldest finished jobs. A running job is never
+    dropped, so a client that polls the status of a live run still sees it."""
+    with SUITE_LOCK:
+        if len(SUITE_JOBS) <= SUITE_MAX_JOBS:
+            return len(SUITE_JOBS)
+        finished = sorted((j for j in SUITE_JOBS.values() if not j.get("running")),
+                          key=lambda j: j.get("ended") or j.get("started") or 0)
+        for j in finished[:len(SUITE_JOBS) - SUITE_MAX_JOBS]:
+            SUITE_JOBS.pop(j["job"], None)
+        return len(SUITE_JOBS)
+
+
+def suite_job_for(node_id, job_id=None):
+    """One job as a plain dict copy: by id when given, otherwise the newest job of that node. The copy leaves
+    the lock, not the live dict, so the run thread and the reader never touch the same object."""
+    with SUITE_LOCK:
+        if job_id:
+            j = SUITE_JOBS.get(str(job_id))
+        else:
+            jobs = [j for j in SUITE_JOBS.values() if j.get("node") == node_id]
+            j = max(jobs, key=lambda x: x.get("started") or 0) if jobs else None
+        return dict(j) if j else None
+
+
+def suite_progress(job_id, p):
+    """The progress callback suite.py calls after every test (progress may be None). It runs in the run thread,
+    so the write goes through the lock and only a copy of the dict is stored - the seam may reuse one dict."""
+    with SUITE_LOCK:
+        job = SUITE_JOBS.get(job_id)
+        if job is not None:
+            job["progress"] = dict(p) if isinstance(p, dict) else {}
+
+
+def suite_miner_refresh(host):
+    """Synchronous status read for one miner (seam, so a test replaces it - no ssh in tests)."""
+    miner_refresh(host)
+
+
+def suite_miner_source(host):
+    """Where the runner reads the miner state from: the existing miner cache through miner_status(), which
+    refreshes a stale entry in the background, so the wait window has something to wait on. Seam, so a test
+    replaces it and nothing is polled or ssh'd. Nothing here starts or stops a miner: the action path is
+    gate._act, and miner control belongs to the dashboard."""
+    return dict((miner_status().get(host) or {}))
+
+
+def suite_miner_prepare(host, wait_s=None):
+    """Miner state at the start of one suite run. Returns (state, acted, note).
+
+    state is "paused" | "running" | "none":
+      - "none": no miner configured for this host, the miner is disabled, or a configured miner is neither
+        running nor paused (stopped by hand) - nothing on that host draws power during the run. The note says
+        which of these it is.
+      - "paused": the miner is paused when the first test starts, by the gate or by this run.
+      - "running": a configured miner is still running when the first test starts (the gate is on but did not
+        pause inside the wait window, or the pause here failed).
+
+    gate ON: nothing is acted on here - the gate pauses by itself when the engine goes busy, and acting on the
+    miner outside the gate would make the gate own a miner it did not pause. Wait up to SUITE_MINER_WAIT_S for
+    the cache to report paused, then continue with what is true. A gate that does not pause in that window is
+    reported, not forced.
+    gate OFF and the miner running: pause it with gate._act(host, mcfg, pause=True) before the first test.
+    `acted` is True only when this call really paused it, so the caller resumes exactly what it paused: a failed
+    pause or a miner someone else stopped is not resumed here.
+
+    A failed pause is recorded with its cause and the suite still runs - the result is then measured next to a
+    running miner, and the stored row says so. Nothing is estimated: a state that is not known is not treated as
+    "not paused".
+    """
+    mcfg = (CFG.get("miners") or {}).get(host)
+    if not mcfg:
+        return "none", False, "no miner config for this host"
+    if mcfg.get("enabled") is False:
+        return "none", False, "miner disabled in config"
+    st = suite_miner_source(host)
+    if not st.get("at"):
+        # Never polled yet (the cache fills lazily after a start): an empty entry is no state. Read it once now,
+        # synchronously - the live run right after a restart read {} as "not running" and measured next to a
+        # mining GPU.
+        suite_miner_refresh(host)
+        st = suite_miner_source(host)
+    if not st.get("at") or (st.get("running") is None and not st.get("paused")):
+        # still unknown (ssh failed, no answer): nothing is acted on - pausing could stop a miner that was off,
+        # and resuming it later would start it against the operator's decision. Recorded as unknown.
+        return "unknown", False, "miner state unknown - not paused"
+    if not st.get("running") and not st.get("paused"):
+        return "none", False, "miner configured but not running"
+    g = gate_cfg(CFG)
+    if not g["enabled"] and st.get("paused"):
+        # gate off and already paused by someone else (an operator): not ours, so finally must not resume it
+        return "paused", False, "already paused before the run"
+    if g["enabled"]:
+        # the gate decides per host in the sampler round; the first test makes the engine busy, so the pause
+        # can only arrive after that round. Waiting is the only correct action here - pausing by hand would
+        # make the gate claim a miner it never paused.
+        # wait_s is what a test passes to skip the wait; production uses the constant. Same deadline rule,
+        # so the test exercises the real branch instead of a different one.
+        deadline = time.time() + (SUITE_MINER_WAIT_S if wait_s is None else wait_s)
+        while not st.get("paused"):
+            if time.time() >= deadline:
+                return "running", False, "gate on, not paused within the wait window"
+            time.sleep(1)
+            st = suite_miner_source(host)
+        return "paused", False, "paused by the gate"
+    if gate is None:
+        return ("running", False, "gate.py missing - cannot pause the miner")
+    ok, note = gate._act(host, mcfg, pause=True)
+    if not ok:
+        # recorded with its cause; the suite runs anyway, so the number is comparable and the condition next
+        # to it is visible
+        return "running", False, f"pause failed: {note}"
+    return "paused", True, "paused for the suite run"
+
+
+def suite_live_power(node_id):
+    """Fallback when no sample exists for a test window: the GPU power the live collect has for that node.
+    This is the last known value, not a measurement of the test window, so the caller stores the origin as
+    "live_collect" - where a number came from has to stay visible. None when the node reports no GPU data.
+    Seam, so a test replaces it and no collection runs in a test."""
+    try:
+        d = collect_all()
+        node = next((x for x in (d.get("nodes") or []) if x.get("id") == node_id), None)
+        gpus = (node or {}).get("gpus") or []
+        return num((gpus[0] or {}).get("power")) if gpus else None
+    except Exception as ex:
+        log_error(f"suite live power {node_id}: {type(ex).__name__}: {ex}")
+        return None
+
+
+def suite_power(node_id, test):
+    """(power_w, power_reason) for one test: the average GPU power of the host inside that test's own window
+    (t_start..t_end), read from the stored samples; the live collect only when nothing is stored there.
+    Nothing is guessed - no samples and no live value is (None, reason), and the reason says which of the two
+    it is, so the reader can tell "no samples", "this node reports no GPU metric" and "the caller supplied
+    nothing" apart. The reason strings are store.py's constants (the S2 block), never re-typed here.
+    store is guaranteed: the run route refuses with 503 when store.py is missing, so a reason can always be
+    written here."""
+    avg, n_key, n_any = store.power_average(node_id, test.get("t_start") or 0, test.get("t_end") or 0)
+    if avg is not None:
+        return avg, None
+    live = suite_live_power(node_id)
+    if live is not None:
+        return live, store.POWER_LIVE
+    if n_any == 0:
+        return None, store.POWER_NO_SAMPLES
+    if n_key == 0:
+        return None, store.POWER_NO_GPU_DATA
+    return None, store.POWER_NO_SAMPLES   # rows of the key exist but none is a usable number
+
+
+def suite_spawn(job_id):
+    """Start one run. Seam: the production path starts the daemon thread, a test replaces this function with a
+    direct call so the run is deterministic and no thread is left running after the test."""
+    threading.Thread(target=suite_run_job, args=(job_id,), daemon=True).start()
+
+
+def suite_start(node_id, extended=False, q="", body=None):
+    """Claim the host slot and start one suite run in a background thread. Same rules as bench_run: one run
+    per host at a time, a request for a host that already has an active run is 429 with bench.busy - a plain
+    benchmark run blocks a suite run and the other way round, because both measure the same GPU.
+    Returns (code, payload); the 202 payload is the one the route documents: {"ok", "node", "job"}.
+    The slot is claimed here and released when the run finishes, not when this request answers, because the
+    run is longer than the request."""
+    if store is None or suite is None:
+        return 503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py or suite.py missing")]}
+    if not bench_cfg()["enabled"]:
+        # Disabled in config: no run, nothing measured, nothing stored - the same refusal shape as the other
+        # bench routes, so the client shows one message key for it.
+        return 403, {"ok": False, "node": node_id, "message_key": "bench.disabled", "errors": [M("bench.disabled")]}
+    node_id = str(node_id or "").strip()[:120]
+    if not node_id:
+        return 400, {"ok": False, "message_key": "suite.no_node", "errors": [M("suite.no_node")],
+                     "nodes": store.suite_nodes()}
+    budget = suite_budget(q, body)
+    blocked = bench_claim(node_id, suite.SUITE)
+    if blocked:
+        return 429, {"ok": False, "node": node_id, "busy": True, "message_key": "bench.busy",
+                     "errors": [M("bench.busy")], "active": blocked}
+    job_id = secrets.token_hex(8)
+    with SUITE_LOCK:
+        SUITE_JOBS[job_id] = {"job": job_id, "node": node_id, "host": bench_host(node_id),
+                              "suite": suite.SUITE, "extended": bool(extended),
+                              "budget_s": budget, "started": time.time(), "running": True,
+                              "progress": None, "result": None, "miner": None, "miner_note": None,
+                              "error": None, "stored": None}
+    suite_prune_jobs()
+    try:
+        suite_spawn(job_id)
+    except Exception as ex:
+        # The run never began: release the slot here, otherwise the host stays blocked for the process.
+        log_error(f"suite start {node_id}: {type(ex).__name__}: {ex}")
+        with BENCH_LOCK:
+            BENCH_ACTIVE.pop(node_id, None)
+        with SUITE_LOCK:
+            j = SUITE_JOBS.get(job_id)
+            if j:
+                j["running"] = False
+                j["error"] = f"{type(ex).__name__}: {ex}"
+        return 500, {"ok": False, "node": node_id, "errors": [M("suite.failed", e=f"{type(ex).__name__}: {ex}")]}
+    return 202, {"ok": True, "node": node_id, "job": job_id, "suite": suite.SUITE,
+                 "budget_s": budget, "extended": bool(extended)}
+
+
+def suite_run_job(job_id):
+    """Body of one suite run in a background thread. The slot claimed by the request is held until the run
+    finishes and released in `finally` - the same rule as bench_run, so a second request for that host gets
+    429 while the suite is running. The miner is never left paused: whatever this function paused is resumed
+    in `finally`, and the release is attempted even when the run itself fails.
+    Only the seam contract of suite.py is used here; nothing is measured in this function."""
+    with SUITE_LOCK:
+        job = SUITE_JOBS.get(job_id)
+    if job is None:
+        return
+    node_id, host = job["node"], job["host"]
+    paused_by_run = False
+    mcfg = (CFG.get("miners") or {}).get(host)
+    try:
+        srv = bench_resolve(node_id)
+        if not srv:
+            with SUITE_LOCK:
+                job["error"] = "engine not found for this node id"
+            return
+        state, acted, note = suite_miner_prepare(host)
+        paused_by_run = acted
+        with SUITE_LOCK:
+            job["miner"], job["miner_note"] = state, note
+        res = suite.run_suite(srv, bench_in_flight, tests=suite_test_names(job["extended"]),
+                              timeout=bench_cfg()["timeout_s"],
+                              progress=lambda p: suite_progress(job_id, p),
+                              budget_s=job["budget_s"])
+        # Power per test, from the samples of that test's own window (or the live collect). The store keeps
+        # the value and its reason; nothing here estimates a power.
+        # a skipped or refused test sent no request: its power is "not run", not "no samples"
+        power = {str(t.get("test") or ""): (suite_power(node_id, t) if t.get("status") == "ok" else (None, "not_run"))
+                 for t in (res.get("tests") or [])}
+        # miner is not part of run_suite's shape: the runner adds it to the result before recording, so the
+        # store can keep the condition the run was measured under. A result that already carries it (the seam
+        # may grow the field later) is not overwritten here.
+        if res.get("miner") is None:            # a key present but empty must not hide the job's own state
+            res["miner"] = job["miner"]
+        stored = store.record_suite(res, power=power)
+        with SUITE_LOCK:
+            job["result"], job["stored"] = res, stored
+    except Exception as ex:
+        log_error(f"suite run {node_id}: {type(ex).__name__}: {ex}")
+        with SUITE_LOCK:
+            job["error"] = f"{type(ex).__name__}: {ex}"
+    finally:
+        with SUITE_LOCK:
+            job["ended"] = time.time()
+            job["running"] = False
+        if paused_by_run and gate is not None and mcfg:
+            ok, note = gate._act(host, mcfg, pause=False)
+            with SUITE_LOCK:
+                job["miner_resumed"] = bool(ok)
+                job["miner_note"] = note or job.get("miner_note")
+            if not ok:
+                # never leave the miner paused: this is the line that reports it when the resume failed
+                log_error(f"suite miner resume {host}: {note}")
+        with BENCH_LOCK:
+            BENCH_ACTIVE.pop(node_id, None)
+
+
+def suite_status(node_id, job_id=None):
+    """GET payload for one node: running, progress, result. The job is read under the lock and a copy is
+    returned, so a run that writes its progress at the same moment is not serialised while it is mutated."""
+    if suite is None:
+        return 503, {"ok": False, "errors": [M("hist.storage_error", msg="suite.py missing")]}
+    j = suite_job_for(node_id, job_id)
+    if j is None:
+        return 200, {"ok": True, "node": node_id, "job": None, "running": False,
+                     "progress": None, "result": None, "message_key": "suite.no_data"}
+    return 200, {"ok": True, "node": j["node"], "job": j["job"], "running": bool(j.get("running")),
+                 "progress": dict(j.get("progress") or {}) if j.get("progress") else None,
+                 "result": j.get("result"), "miner": j.get("miner"), "miner_note": j.get("miner_note"),
+                 **({"miner_resumed": j["miner_resumed"]} if j.get("miner_resumed") is not None else {}),
+                 "error": j.get("error"), "stored": j.get("stored")}
+
+
+def suite_compare_payload(rng, max_rows=None):
+    """Compare payload for one range: only rows of today's suite_hash, the same rule as bench_current() -
+    a stored run measured under an older definition table is not mixed into the comparison."""
+    if store is None or suite is None:
+        return 503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py or suite.py missing")]}
+    sh = suite_hash_now()
+    if not sh:
+        return 503, {"ok": False, "errors": [M("hist.storage_error", msg="suite_hash failed")]}
+    # the route calls this without a row cap; None reached int() in store.suite_nodes and every compare was a 503
+    # at least 200: a small bench.max_rows (it can be 1) must not cut the comparison below one row per test
+    max_rows = max(200, int(max_rows or bench_cfg()["max_rows"]))
+    try:
+        rows = store.suite_compare(HIST_RANGES.get(rng, 3600), sh, max_rows)
+    except Exception as ex:
+        log_error(f"suite compare: {type(ex).__name__}: {ex}")
+        return 503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
+                     "message_key": "hist.storage_error"}
+    return 200, {"ok": True, "range": rng, "rows": rows, "suite": suite.SUITE, "suite_hash": sh,
+                 "nodes": store.suite_nodes(max_rows),
+                 "message_key": None if rows else "suite.no_data"}
 
 
 
@@ -1356,6 +1788,11 @@ def miner_refresh(host):
                 if st["service"] in ("active", "activating") and not p:
                     st["running"] = True
                     st["starting"] = True
+                elif st["service"] in ("inactive", "failed") and not p:
+                    # The unit is stopped and the API is silent: a known state (off), not "unknown" - the same rule
+                    # as a process listing without the process on an ssh host. Read live as unknown on .76.
+                    st["running"] = False
+                    st.pop("note_code", None)
                 # miner-gate freezes the miner via SIGSTOP (unit stays 'active'): report as paused.
                 # The process name comes from the config, not from one hard-coded name: a machine running a
                 # differently named miner (here pearlminer under pearl-miner.service) was read as running even
@@ -1976,7 +2413,7 @@ class H(BaseHTTPRequestHandler):
             rows = store.bench_rows(node, profile, HIST_RANGES[rng], max_rows)
             # The comparison is against the conditions the fixed set uses today: a stored best from a
             # different set is a different series, so it is refused instead of being mixed in.
-            best = store.bench_best(node, profile or None, self._bench_conditions(profile))
+            best = bench_best_current(store.bench_best(node, profile or None, self._bench_conditions(profile)))
         except Exception as ex:
             return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
                                     "message_key": "hist.storage_error"})
@@ -2006,7 +2443,7 @@ class H(BaseHTTPRequestHandler):
                                     "errors": [M("bench.export_no_node")], "nodes": store.bench_nodes()})
         try:
             rows = store.bench_rows(node, profile or None, HIST_RANGES[rng], max_rows)
-            best = store.bench_best(node, profile or None, self._bench_conditions(profile))
+            best = bench_best_current(store.bench_best(node, profile or None, self._bench_conditions(profile)))
             best_rows = best.get("rows") or []
             comparable = best.get("comparable", True)
         except Exception as ex:
@@ -2183,13 +2620,26 @@ class H(BaseHTTPRequestHandler):
                 return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
             _, rng, _, _ = self._bench_params(q)
             try:
-                rows = store.bench_compare(HIST_RANGES[rng])
+                rows = bench_current(store.bench_compare(HIST_RANGES[rng]))
             except Exception as ex:
                 log_error(f"bench compare: {type(ex).__name__}: {ex}")
                 return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")],
                                         "message_key": "hist.storage_error"})
             return self._json(200, {"ok": True, "range": rng, "rows": rows,
                                     "message_key": None if rows else "bench.no_data"})
+        if p == "/api/bench/suite/status":
+            # The run itself happens in a background thread; this route reads the job map under SUITE_LOCK
+            # and returns copies, so a run writing its progress at the same moment is not serialised while it
+            # is mutated. Same login and host guards as every other bench route (they are at the top of do_GET).
+            qp = query_params(q)
+            code, payload = suite_status(str(qp.get("node") or "").strip()[:120], qp.get("job"))
+            return self._json(code, payload)
+        if p == "/api/bench/suite/compare":
+            # Only rows of today's suite_hash: a run measured under an older definition table is a different
+            # series, the same rule as bench_current() for the profile comparison.
+            _, rng, max_rows, _ = self._bench_params(q)
+            code, payload = suite_compare_payload(rng, max_rows)
+            return self._json(code, payload)
         if p == "/api/bench/history":
             return self._bench_history(q)
         if p == "/api/bench/export":
@@ -2303,6 +2753,17 @@ class H(BaseHTTPRequestHandler):
                 log_error(f"bg delete: {type(ex).__name__}: {ex}")
                 return self._json(500, {"ok": False, "errors": [M("srv.bg_write")]})
             return self._json(200, {"ok": True, "name": name})
+        if p == "/api/bench/suite":
+            # One std-v1 run on one engine, in a claimed slot (the same rules as the bench run route: one run
+            # per host, 429 bench.busy for a second request). The run itself is a background thread, so this
+            # answers 202 with the job id and the client reads the progress through the status route. The host
+            # allow list, the login and the Origin check are the guards already applied at the top of do_POST -
+            # nothing here adds its own check, and nothing here measures a token itself.
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            qp = query_params(qs)
+            node = str((body.get("node") or qp.get("node") or "").strip())[:120]
+            code, payload = suite_start(node, suite_flag(body.get("extended") or qp.get("extended")), qs, body)
+            return self._json(code, payload)
         if p == "/api/bench/clear":
             # Deleting stored runs is a write, so it goes through the same guards as every other POST route:
             # host allow list, login, Origin. Node is optional - without one the whole bench namespace is

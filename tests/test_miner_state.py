@@ -250,6 +250,17 @@ class MinerRefreshTests(unittest.TestCase):
         server.miner_refresh(self.HOST)
         self.assertIs(server.MINER[self.HOST]["detected"], True)
 
+    def test_unit_inactive_with_silent_api_is_off_not_unknown(self):
+        from tests.test_server_misc import server
+        server._miner_run = lambda host, cfg, what: (1, "")              # API silent
+        self.server.subprocess.run = lambda cmd, **kw: type("R", (), {"stdout": "inactive\n" if "is-active" in cmd else "",
+                                                                       "stderr": "", "returncode": 3})()
+        server.miner_refresh(self.HOST)
+        st = server.MINER[self.HOST]
+        self.assertIs(st["running"], False)
+        self.assertIsNone(st.get("note_code"))
+        self.assertTrue(st["detected"])                                   # a known off counts as detected
+
     def test_unit_active_with_answering_api_is_not_starting(self):
         """An answering API on an active unit is a normal running miner. Setting starting here kept health
         from ever giving a verdict on this host (found live on the systemd miner after f68f5e6)."""

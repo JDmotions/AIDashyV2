@@ -90,6 +90,15 @@ def norm_profile(profile):
     return name if name in PROMPT_SETS or agentic_n(name) else DEFAULT_PROFILE
 
 
+# Measurement method, part of the stored conditions. 2: reasoning deltas (reasoning_content / reasoning) count as
+# generated tokens. Method 1 started TTFT at the first *content* delta, so on an engine that streams its thinking
+# separately TTFT held the whole thinking phase, prefill was far too low and decode (all completion tokens over the
+# short answer window) far too high - a 5080 showed twice the decode of a 5090. Runs of method 1 are never compared
+# with method 2: the hash differs.
+METHOD = 2
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
 def prompt_hash(profile):
     """Hash of the fixed prompt set, stored with every run so runs are only compared when the set,
     max_tokens and temperature match. sha256 over the prompts joined with \\n, so the same set gives the
@@ -98,16 +107,20 @@ def prompt_hash(profile):
     n = agentic_n(profile)
     if n:                       # the concurrency is part of the condition: x4 is never compared with x2
         text += f"\nconcurrency={n}"
+    text += f"\nmethod={METHOD}"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def new_run(node_id, profile, ts=None):
-    """Shape of one run - identical to the bench_runs columns, so store.record_run writes it as is."""
+    """Shape of one run - identical to the bench_runs columns, so store.record_run writes it as is. The std-v1
+    fields (prompt_tokens, completion_tokens, first_content_s, content) are additions on top: they stay None for a
+    run that reports nothing, and the bench_runs columns are untouched by them."""
     return {"ts": int(ts or time.time()), "node_id": node_id, "profile": str(profile or DEFAULT_PROFILE),
             "prompt_hash": prompt_hash(profile), "max_tokens": int(MAX_TOKENS),
             "temperature": float(TEMPERATURE),
             "ttft_s": None, "prefill_tok_s": None, "decode_tok_s": None, "tokens": 0, "wall_s": 0.0,
-            "ok": False, "error": None}
+            "ok": False, "error": None,
+            "prompt_tokens": None, "completion_tokens": None, "first_content_s": None, "content": ""}
 
 
 def _num(v):
@@ -141,18 +154,43 @@ def _post(srv, path, payload, timeout=None):
         return None, f"{type(ex).__name__}: {ex}"
 
 
-def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True):
+def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True, extra=None,
+            keep_content=False):
     """One benchmark run: fixed max_tokens, temperature 0, streamed so TTFT is measurable.
     Returns the run dict. ok=False only on a transport or parse error - an engine that answers with no
     content is not an error, it just has nothing to measure.
 
     With `stream` the answer is read as it arrives (server-streamed, as the stored values imply): the
-    first content chunk is the TTFT. Without it the whole body arrives at once, so the first byte is the
+    first generated chunk (content or reasoning, measurement method 2) is the TTFT. Without it the whole body arrives at once, so the first byte is the
     first token and the prefill/decode split stays None. `stream=True` is what the fixed conditions
-    require for a comparable TTFT; the non-streamed path exists for engines that ignore stream."""
+    require for a comparable TTFT; the non-streamed path exists for engines that ignore stream.
+
+    `extra` is merged into the request payload (the std-v1 conditions: thinking flag, ignore_eos,
+    cache_prompt, response_format). A non-dict or an empty extra changes nothing, so every existing caller
+    keeps the request it sent before. Beyond the stored columns the run dict also carries what suite.py needs:
+    prompt_tokens and completion_tokens from usage, first_content_s (time to the first content delta, None when
+    the engine never produced content), and content - the answer text, kept only when
+    `keep_content` is set (the tool_json path), because a whole suite of answers is not something
+    to hold in memory.
+
+    The run's max_tokens is the value actually sent, so an extra that fixes a per-test length shows up in the
+    run; temperature stays the constant unless extra overrides it."""
     run = new_run(node_id or srv.get("id"), profile)
     payload = {"messages": [{"role": "user", "content": prompt}],
                "max_tokens": int(MAX_TOKENS), "temperature": float(TEMPERATURE)}
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            payload[key] = value
+        if payload.get("max_tokens") is not None:
+            try:
+                run["max_tokens"] = int(payload["max_tokens"])
+            except (TypeError, ValueError):
+                pass
+        if payload.get("temperature") is not None:
+            try:
+                run["temperature"] = float(payload["temperature"])
+            except (TypeError, ValueError):
+                pass
     if stream:
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
@@ -163,7 +201,8 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
         run["wall_s"] = time.time() - t0
         return run
 
-    usage, pieces, ttft, streamed = None, 0, None, False
+    usage, pieces, ttft, streamed, reasoning = None, 0, None, False, 0
+    content_s, answer = None, []
     try:
         for raw_line in r:
             line = raw_line.decode("utf-8", "replace").strip()
@@ -183,6 +222,14 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
                     run["wall_s"] = time.time() - t0
                     return run
                 usage = obj.get("usage") or usage
+                # The non-streamed path has one phase: the whole generation happened before this byte, so the
+                # first content delta is as late as the first token. Recording it keeps the field meaningful here.
+                body = (obj.get("choices") or [{}])[0]
+                piece = (body.get("delta") or {}).get("content") or body.get("message", {}).get("content") \
+                    or body.get("text") or ""
+                if piece:
+                    content_s = first - t0
+                    answer.append(piece)
                 ttft = first - t0
                 break
             data = line[5:].strip()
@@ -192,14 +239,34 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
                 chunk = json.loads(data)
             except Exception:
                 continue
+            if isinstance(chunk, dict) and chunk.get("error"):
+                # An error object inside the stream (some engines refuse a too long prompt this way after the
+                # 200 OK) is the engine's own refusal: a failed run with its words, never a run with no data.
+                err = chunk["error"]
+                run["error"] = str(err.get("message") if isinstance(err, dict) else err)[:200]
+                run["wall_s"] = time.time() - t0
+                return run
             streamed = True
             usage = chunk.get("usage") or usage
             for ch in chunk.get("choices") or []:
-                piece = (ch.get("delta") or {}).get("content") or ch.get("text") or ""
+                delta = ch.get("delta") or {}
+                piece = delta.get("content") or ch.get("text") or ""
+                thought = next((delta[f] for f in REASONING_FIELDS if delta.get(f)), "")
                 if piece:
+                    # Time to the first content delta, separately from TTFT: on a thinking engine the first token of
+                    # either kind ends the prefill, so TTFT and first_content_s are different numbers by design.
+                    if content_s is None:
+                        content_s = time.time() - t0
+                    if keep_content:
+                        answer.append(piece)
+                if piece or thought:
+                    # The first generated token of either kind ends the prefill: thinking is decode work too,
+                    # and completion_tokens counts it. Only content would put the thinking phase into TTFT.
                     if ttft is None:
                         ttft = time.time() - t0
                     pieces += 1
+                    if thought:
+                        reasoning += 1
     except Exception as ex:
         run["error"] = f"{type(ex).__name__}: {ex}"
         run["wall_s"] = time.time() - t0
@@ -228,6 +295,13 @@ def run_once(srv, prompt, profile=None, node_id=None, timeout=None, stream=True)
         run["decode_tok_s"] = out / (wall - ttft)
     run["ttft_s"] = ttft
     run["wall_s"] = wall
+    # The new fields are filled from usage when the engine reports it, otherwise from what was streamed.
+    # An engine that produced no content at all leaves first_content_s None - nothing is guessed here.
+    run["prompt_tokens"] = int(prompt_tokens) if prompt_tokens is not None else None
+    run["completion_tokens"] = int(out) if out is not None else None
+    run["first_content_s"] = content_s
+    run["content"] = "".join(answer)[:4000]
+    run["reasoning_chunks"] = reasoning     # >0: the engine thought; in the response (not stored in bench_runs)
     return run
 
 
