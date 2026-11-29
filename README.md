@@ -219,7 +219,7 @@ Placeholders used below – replace them with your own folders:
 
 | Placeholder | Meaning |
 |---|---|
-| `<MINER_DIR>` | folder of the miner (where `SRBMiner-MULTI` / `SRBMiner-MULTI.exe` lives) |
+| `<MINER_DIR>` | folder of the miner (where `Miner` / `Miner.exe` lives) |
 | `<STATE_DIR>` | folder for the watchdog's pause file, counter and log (Windows default `C:\ProgramData\miner`, Linux `/run`) |
 | `<DASHBOARD_DIR>` | folder where AIdashy is cloned |
 
@@ -245,8 +245,8 @@ Placeholders used below – replace them with your own folders:
   "192.168.0.20": {
     "kind": "ssh", "user": "miner", "key": "keys/miner_ed25519",
     "start":  "del /q \"<STATE_DIR>\\paused.flag\" 2>nul & schtasks /run /tn MinerStart",
-    "stop":   "type nul > \"<STATE_DIR>\\paused.flag\" & taskkill /im SRBMiner-MULTI.exe /f",
-    "status": "tasklist /FI \"IMAGENAME eq SRBMiner-MULTI.exe\" /NH & curl.exe -s -m 3 http://127.0.0.1:21550/",
+    "stop":   "type nul > \"<STATE_DIR>\\paused.flag\" & taskkill /im Miner.exe /f",
+    "status": "tasklist /FI \"IMAGENAME eq Miner.exe\" /NH & curl.exe -s -m 3 http://127.0.0.1:21550/",
     "process": "SRBMiner-MULTI.exe"
   }
 }
@@ -289,7 +289,7 @@ journalctl -t miner-watchdog          # what it did
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
-  -MinerExe "<MINER_DIR>\SRBMiner-MULTI.exe" `
+  -MinerExe "<MINER_DIR>\Miner.exe" `
   -MinerArgs "--algorithm <algo> --pool <pool:port> --wallet <wallet> --api-enable --api-port 21550"
 ```
 
@@ -327,7 +327,7 @@ python3 -m unittest discover tests      # 150 tests, standard library only
 
 108 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
 phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
-suite covers. Test runs use placeholder values in `/tmp/opencode/<package>/`, never a copy of the
+suite covers. Test runs use placeholder values in `/tmp/<package>/`, never a copy of the
 production config with keys or a password hash, and they do not restart the service.
 
 ## License
