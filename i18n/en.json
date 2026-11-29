@@ -505,5 +505,11 @@
   "gate.manual": "manual pause flag set - the gate does not act",
   "bench.series_replaced": "A new series was started: the stored best was measured under other conditions (older prompt set or measurement method).",
   "suite.miner_unknown": "unknown",
-  "suite.json_invalid": "the answer was not a valid JSON object with the asked keys"
+  "suite.json_invalid": "the answer was not a valid JSON object with the asked keys",
+  "cfg.th_labels": "Labels (GPU / CPU / RAM)",
+  "cfg.label_gpu": "GPU",
+  "cfg.label_cpu": "CPU",
+  "cfg.label_ram": "RAM",
+  "cfg.label_auto": "automatic",
+  "cfg.labels_hint": "Shown in the graphs of that resource instead of the machine name. Empty = derived from the hardware the machine reports."
 }

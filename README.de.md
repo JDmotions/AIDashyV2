@@ -43,7 +43,12 @@ python3 server.py            # <DASHBOARD_DIR> = beliebiger Ordner; legt config.
 
 Dann im Browser `http://<rechner>:8095/config` öffnen und eintragen:
 
-- **Rechner** (IP, Name, Rolle) – Engines werden per Port-Scan (`scan_ports`) automatisch gefunden
+- **Rechner** (IP, Name, Rolle) – Engines werden per Port-Scan (`scan_ports`) automatisch gefunden. Optional
+  **Bezeichnungen** pro Rechner für GPU, CPU und RAM: Jeder Graph wird mit seiner Ressource beschriftet (VRAM und
+  GPU-Leistung mit „2× RTX 3090“, CPU mit „i9-9900K“, RAM mit „128 GB“) statt mit dem Rechnernamen, der im Tooltip
+  bleibt. Leere Felder werden aus der gemeldeten Hardware abgeleitet (Herstellerwörter weg, gleiche Karten gezählt,
+  RAM auf die verbaute Modulgröße gerundet); das Feld zeigt den abgeleiteten Wert als Platzhalter. Rechner mit
+  gleicher Bezeichnung unterscheidet eine abweichende Ressource („Ryzen 9 7945HX · RTX 5090“).
 - **API-Keys** bzw. Key-Dateien der Engines
 - **Engines** (Name, Farbe, UI-Pfad je Diensttyp)
 
@@ -417,10 +422,10 @@ Gemessen auf den Rechnern des Autors (Budget 5 min, alle drei parallel): RTX 509
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 293 Tests, nur Standardbibliothek
+python3 -m unittest discover tests      # 308 Tests, nur Standardbibliothek
 ```
 
-292 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
+307 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
 Rate zeigt Phase prefill, was ein per-Adapter-Flag braucht). `tests/README.md` listet die offenen Punkte und
 was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/<paket>/`, nie eine Kopie der
 Produktionsconfig mit Keys oder Passwort-Hash, und starten den Dienst nicht neu.

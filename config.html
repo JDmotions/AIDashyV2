@@ -54,7 +54,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
   <section class="card">
     <h2 data-i18n="cfg.machines"></h2>
     <p class="hint" data-i18n-html="cfg.machines_hint">Pro Rechner wird der Port-Bereich abgesucht. Welche Engine läuft (Maya, Basalt, Strata …), erkennt das Dashboard selbst über <code>/v1/status → service</code>. Zieht ein Modell auf einen anderen Rechner um, erscheint es automatisch dort. Es werden nur private LAN- oder Tailscale-Adressen abgefragt.</p>
-    <table><thead><tr><th style="width:22%" data-i18n="cfg.th_host"></th><th style="width:18%" data-i18n="cfg.th_name"></th><th data-i18n="cfg.th_role"></th><th style="width:30%" data-i18n="cfg.th_found"></th><th></th></tr></thead><tbody id="machines"></tbody></table>
+    <table><thead><tr><th style="width:22%" data-i18n="cfg.th_host"></th><th style="width:18%" data-i18n="cfg.th_name"></th><th data-i18n="cfg.th_role"></th><th style="width:20%" data-i18n="cfg.th_labels"></th><th style="width:24%" data-i18n="cfg.th_found"></th><th></th></tr></thead><tbody id="machines"></tbody></table>
     <div class="row-actions"><button id="addM" data-i18n="cfg.add_machine"></button><button id="scanAll" data-i18n="cfg.scan_all"></button></div>
   </section>
 
@@ -150,8 +150,10 @@ const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&g
 let CFG=null;
 const msg=(t,ok)=>{const m=$("#msg");m.textContent=t;m.className=ok?"ok":"bad";};
 
+let LABELS_AUTO={};          // derived hardware labels per host, placeholders for empty overrides
 function mRow(m={}){const tr=document.createElement("tr");
-  tr.innerHTML=`<td><input class="mono" data-k="host" value="${esc(m.host)}" placeholder="192.168.0.x"></td><td><input data-k="name" value="${esc(m.name)}"></td><td><input data-k="role" value="${esc(m.role)}"></td><td><div class="disc">–</div></td><td><button class="x" title="${t("cfg.scan_now")}" data-i18n-title="cfg.scan_now" data-a="scan">⟳</button> <button class="x" data-a="del">✕</button></td>`;
+  tr.innerHTML=`<td><input class="mono" data-k="host" value="${esc(m.host)}" placeholder="192.168.0.x"></td><td><input data-k="name" value="${esc(m.name)}"></td><td><input data-k="role" value="${esc(m.role)}"></td><td>${["gpu","cpu","ram"].map(k=>{const a=((LABELS_AUTO||{})[m.host]||{})[k];
+      return `<input data-l="${k}" value="${esc((m.labels||{})[k]||"")}" placeholder="${esc(t("cfg.label_"+k)+": "+(a||t("cfg.label_auto")))}" title="${esc(t("cfg.labels_hint"))}" style="margin-bottom:2px">`}).join("")}</td><td><div class="disc">–</div></td><td><button class="x" title="${t("cfg.scan_now")}" data-i18n-title="cfg.scan_now" data-a="scan">⟳</button> <button class="x" data-a="del">✕</button></td>`;
   tr.querySelector('[data-a=del]').onclick=()=>tr.remove();
   tr.querySelector('[data-a=scan]').onclick=()=>scan(tr);
   $("#machines").append(tr);return tr;}
@@ -175,6 +177,7 @@ function oRow(e,state){const tr=document.createElement("tr");tr.dataset.id=e.id;
 function fill(c){CFG=c;
   ["machines","services","keys","keyfiles","others"].forEach(id=>$("#"+id).innerHTML="");
   (c.engine_catalog||[]).forEach(e=>oRow(e,(c.engines||{})[e.id]));
+  LABELS_AUTO=c.labels_auto||{};
   (c.machines||[]).forEach(mRow);
   Object.entries(c.services||{}).forEach(([k,v])=>sRow(k,v));
   (c.keys||[]).forEach(kRow);(c.key_files||[]).forEach(fRow);
@@ -199,7 +202,8 @@ function gather(){
   const services={};
   for(const tr of $("#services").children){const id=val(tr,"id").toLowerCase();if(id) services[id]={name:val(tr,"name"),color:val(tr,"color"),ui:val(tr,"ui")};}
   return {
-    machines:[...$("#machines").children].map(tr=>({host:val(tr,"host"),name:val(tr,"name"),role:val(tr,"role")})).filter(m=>m.host),
+    machines:[...$("#machines").children].map(tr=>({host:val(tr,"host"),name:val(tr,"name"),role:val(tr,"role"),
+      labels:Object.fromEntries(["gpu","cpu","ram"].map(k=>[k,(tr.querySelector(`[data-l=${k}]`)||{}).value?.trim()||""]))})).filter(m=>m.host),
     services,
     keys:[...$("#keys").children].map(tr=>tr.dataset.keep!==undefined?{keep:+tr.dataset.keep}:{value:tr.querySelector("input").value}).filter(k=>k.keep!==undefined||k.value.trim()),
     engines:Object.fromEntries([...$("#others").children].map(tr=>[tr.dataset.id,{enabled:tr.querySelector("[data-k=on]").checked,ports:tr.querySelector("[data-k=ports]").value.trim()}])),

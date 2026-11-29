@@ -808,6 +808,133 @@ COLLECT = {"at": 0, "data": None}
 COLLECT_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------- hardware labels per machine
+# A graph about a resource is labelled with that resource, not with the whole machine name: VRAM and GPU power by
+# "2× RTX 3090", CPU by "i9-9900K", system RAM by "128 GB". Each label is derived from what the machine reports
+# (one definition, here) and can be overridden per machine in the config (machines[].labels.gpu/cpu/ram; an empty
+# field means automatic). Nothing is guessed: a machine that reports no GPU names gets no GPU label, and the UI
+# falls back to the machine name.
+LABEL_KINDS = ("gpu", "cpu", "ram")
+LABEL_MAX = 40
+LABELS_AUTO = {}          # host -> derived labels without overrides (the config page shows them as placeholders)
+LABELS_LOCK = threading.Lock()   # written by the collect (sampler/request thread), read by /api/config
+RAM_SIZES_GB = (4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048)
+
+
+def gpu_short(name):
+    """'NVIDIA GeForce RTX 3090' -> 'RTX 3090', 'AMD Radeon RX 7900 XTX' -> 'RX 7900 XTX',
+    'Intel(R) Arc(TM) A770 Graphics' -> 'Arc A770'. Vendor and marketing words go, the model stays."""
+    s = re.sub(r"\((R|TM|C)\)", "", str(name or ""))
+    s = re.sub(r"\b(NVIDIA|AMD|Intel|GeForce|Radeon)\b", "", s, flags=re.I)
+    s = re.sub(r"\bGraphics\b", "", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def cpu_short(name):
+    """'Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz' -> 'i9-9900K', 'AMD Ryzen 9 7945HX with Radeon Graphics' ->
+    'Ryzen 9 7945HX', 'AMD EPYC 7763 64-Core Processor' -> 'EPYC 7763'."""
+    s = re.sub(r"\((R|TM|C)\)", "", str(name or ""))
+    s = re.sub(r"@.*$", "", s)
+    s = re.sub(r"(\bwith\b|\bw/).*$", "", s, flags=re.I)          # 'with Radeon Graphics', 'w/ Radeon 780M'
+    s = re.sub(r"\b\d+-Cores?\b|\bProcessor\b|\bCPU\b", "", s, flags=re.I)
+    s = re.sub(r"\b\d+(st|nd|rd|th)\s+Gen\b", "", s, flags=re.I)      # '13th Gen Intel(R) Core(TM) i7-13700K'
+    s = re.sub(r"\b(Intel|AMD)\b", "", s, flags=re.I)
+    s = re.sub(r"\bCore\s+(?=i\d)", "", s, flags=re.I)                  # 'Core i9' -> 'i9', 'Core Ultra' stays
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def gpu_label(gpus):
+    """'2× RTX 3090', mixed cards in reporting order: 'RTX 3090 + RTX 3060'. None without GPU names."""
+    # "GPU" is the placeholder the collector puts in when a machine reports no name - not a model, not a label
+    names = [n for n in (gpu_short(g.get("name")) for g in gpus or [] if isinstance(g, dict))
+             if n and n.upper() != "GPU"]
+    if not names:
+        return None
+    order, count = [], {}
+    for nm in names:
+        if nm not in count:
+            order.append(nm)
+        count[nm] = count.get(nm, 0) + 1
+    return " + ".join((f"{count[nm]}× {nm}" if count[nm] > 1 else nm) for nm in order)
+
+
+def ram_label(total_bytes):
+    """Installed size, not the size the OS reports: the OS keeps a few GiB for itself (124.7 GiB visible on a
+    128 GB machine). The next usual module size within 15 % is the label; otherwise the rounded GiB."""
+    try:
+        gib = float(total_bytes) / 2 ** 30
+    except (TypeError, ValueError):
+        return None
+    if gib < 0.5:
+        return None
+    # 25 %: reserved memory (iGPU, IOMMU, firmware) shows a 16 GB machine as ~13.5 GiB
+    size = next((g for g in RAM_SIZES_GB if gib <= g <= gib * 1.25), None)
+    return f"{size if size else int(gib + 0.5)} GB"
+
+
+def _short(text, n):
+    text = str(text or "")
+    return text if len(text) <= n else text[:n - 1].rstrip(" ,;-") + "…"
+
+
+def hw_labels(nodes, machines_cfg):
+    """Set node["labels"] = {gpu, cpu, ram} for every node, per machine. A config override wins over the derived
+    label. Two machines with the same label in one kind get their machine name appended (two RTX 3090 rigs must
+    not be two identical rows). A kind without data stays None; the UI shows the machine name then."""
+    by_host = {}
+    for d in nodes:
+        h = d.get("host")
+        if h and (h not in by_host or (d.get("online") and not by_host[h].get("online"))):
+            by_host[h] = d                         # one source per machine: an online engine reports the hardware
+    over = {str(m.get("host")): (m.get("labels") or {}) for m in machines_cfg or [] if isinstance(m, dict)}
+    names = {str(m.get("host")): str(m.get("name") or m.get("host")) for m in machines_cfg or [] if isinstance(m, dict)}
+    out, autos = {}, {}
+    for h, d in by_host.items():
+        auto = {"gpu": gpu_label(d.get("gpus")), "cpu": cpu_short(d.get("cpu_name")) or None,
+                "ram": ram_label(d.get("ram_total"))}
+        autos[h] = dict(auto)
+        lab = {}
+        for k in LABEL_KINDS:
+            o = str((over.get(h) or {}).get(k) or "").strip()[:LABEL_MAX]
+            lab[k] = o or auto[k]
+        out[h] = lab
+    base = {h: dict(lab) for h, lab in out.items()}      # labels before any suffix: the tie-break reads these
+    for k in LABEL_KINDS:
+        seen = {}
+        for h, lab in base.items():
+            if lab[k]:
+                seen.setdefault(lab[k], []).append(h)
+        for label, hosts in seen.items():
+            if len(hosts) < 2:
+                continue
+            # Tell the machines apart by another resource that differs between them (GPU first: "Ryzen 9 7945HX ·
+            # RTX 5090"). Only when nothing differs the machine name is used, shortened - a long machine name is
+            # exactly the text these labels replace.
+            other = next((o for o in ("gpu", "cpu", "ram") if o != k
+                          and all(base[h][o] for h in hosts) and len({base[h][o] for h in hosts}) == len(hosts)), None)
+            for h in hosts:
+                tag = base[h][other] if other else _short(names.get(h) or by_host[h].get("machine") or h, 20)
+                out[h][k] = f"{label} · {tag}"
+    # last guard: two rows that are still identical (same free-text names, or names cut to the same prefix) get
+    # a running number, so a graph never shows two indistinguishable rows
+    for k in LABEL_KINDS:
+        seen = {}
+        for h in sorted(out):
+            if out[h][k]:
+                seen.setdefault(out[h][k], []).append(h)
+        for label, hosts in seen.items():
+            if len(hosts) > 1:
+                for i, h in enumerate(hosts, 1):
+                    out[h][k] = f"{label} #{i}"
+    with LABELS_LOCK:
+        # replaced, not updated: a machine removed from the config disappears from the placeholders
+        LABELS_AUTO.clear()
+        LABELS_AUTO.update(autos)
+    for d in nodes:
+        d["labels"] = dict(out.get(d.get("host")) or {k: None for k in LABEL_KINDS})
+    return out
+
+
 def collect_all(sampler=False):
     """Query all hosts in parallel. The result is cached briefly so several open browsers
     (phone, desktop, tunnel) don't each trigger their own query wave to all nodes.
@@ -838,6 +965,10 @@ def collect_all(sampler=False):
                                           and str(d.get("model") or "").lower() in known)]
         for d in nodes:
             remember_peaks(d)
+        try:
+            hw_labels(nodes, CFG.get("machines"))
+        except Exception as ex:                    # a label is display only: never break the collect for it
+            log_error(f"hw labels: {type(ex).__name__}: {ex}")
         for host in sorted({d.get("host") for d in nodes if d.get("host")}):
             with HIST_FAIL_LOCK:      # taken inside COLLECT_LOCK; no path takes them in the other order
                 f = HIST_FAIL.setdefault(host, {"n": 0, "at": time.time()})
@@ -1957,6 +2088,9 @@ def public_config():
     # all known third-party engines with default ports (for the config step "Other engines")
     c["engine_catalog"] = [{"id": k, "name": engines.DEFAULTS[k][0], "ports": engines.PORTS[k]} for k in engines.ORDER]
     c.setdefault("engines", {})
+    # derived hardware labels per host, so an empty override field can show what "automatic" means right now
+    with LABELS_LOCK:
+        c["labels_auto"] = {h: dict(v) for h, v in LABELS_AUTO.items()}
     c["rev"] = config_rev()
     return c
 
@@ -2050,7 +2184,13 @@ def apply_config(new, miners=None):
         host = str(m.get("host", "")).strip()
         if not host:
             continue
-        machines.append({"host": host, "name": str(m.get("name") or host).strip(), "role": str(m.get("role") or "").strip()})
+        # labels: optional per-resource overrides (gpu/cpu/ram), trimmed and capped; empty means automatic and is
+        # not stored, so the config only carries what the user actually set
+        lab = m.get("labels") if isinstance(m.get("labels"), dict) else {}
+        lab = {k: str(lab.get(k) or "").strip()[:LABEL_MAX] for k in LABEL_KINDS}
+        lab = {k: v for k, v in lab.items() if v}
+        machines.append({"host": host, "name": str(m.get("name") or host).strip(), "role": str(m.get("role") or "").strip(),
+                         **({"labels": lab} if lab else {})})
     if not machines:
         err.append(M("srv.min_machine"))
     ports = str(new.get("scan_ports", "")).replace(" ", "")

@@ -505,5 +505,11 @@
   "gate.manual": "manuelle Pause-Datei gesetzt – das Gate greift nicht ein",
   "bench.series_replaced": "Neue Messreihe begonnen: der gespeicherte Bestwert stammt aus anderen Bedingungen (älteres Prompt-Set oder ältere Messmethode).",
   "suite.miner_unknown": "unbekannt",
-  "suite.json_invalid": "die Antwort war kein gültiges JSON-Objekt mit den verlangten Schlüsseln"
+  "suite.json_invalid": "die Antwort war kein gültiges JSON-Objekt mit den verlangten Schlüsseln",
+  "cfg.th_labels": "Bezeichnungen (GPU / CPU / RAM)",
+  "cfg.label_gpu": "GPU",
+  "cfg.label_cpu": "CPU",
+  "cfg.label_ram": "RAM",
+  "cfg.label_auto": "automatisch",
+  "cfg.labels_hint": "Wird in den Graphen dieser Ressource statt des Rechnernamens gezeigt. Leer = aus der gemeldeten Hardware abgeleitet."
 }

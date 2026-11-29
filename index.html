@@ -500,7 +500,7 @@ function compare(nodes){
     [t("cmp.uptime"),d=>d.uptime_s,0,dur],
     [t("cmp.latency"),d=>d.latency_ms,-1,v=>n(v)+" ms"],
   ];
-  let h=`<tr><th></th>${on.map(d=>`<th><span class="tag" style="background:${colorOf(d)}"></span>${esc(d.name)}<br><span class="scope">${esc(d.machine||"")}</span></th>`).join("")}</tr>`;
+  let h=`<tr><th></th>${on.map(d=>`<th><span class="tag" style="background:${colorOf(d)}"></span>${esc(d.name)}<br><span class="scope" title="${esc(scrub(d.machine||d.host||""))}">${esc(scrub((d.labels||{}).gpu||d.machine||""))}</span></th>`).join("")}</tr>`;
   for(const [l,f,dir,fmt] of rows){
     const vals=on.map(f); let bi=-1;
     if(dir===1||dir===-1){const nums=vals.map(v=>typeof v==="number"&&isFinite(v)?v:null);const c=nums.filter(v=>v!=null);if(c.length>1){const t=dir===1?Math.max(...c):Math.min(...c);bi=nums.indexOf(t);}}
@@ -510,7 +510,7 @@ function compare(nodes){
 }
 
 function requests(nodes){
-  const all=[];for(const d of nodes) if(d.online) for(const r of d.requests) all.push({...r,color:colorOf(d),name:d.name+" @ "+(d.machine||"")});
+  const all=[];for(const d of nodes) if(d.online) for(const r of d.requests) all.push({...r,color:colorOf(d),name:d.name+" @ "+scrub((d.labels||{}).gpu||d.machine||"")});
   all.sort((a,b)=>(b.time||0)-(a.time||0));
   let h=`<tr>${["node","time","duration","prompt","reuse","out","prefill","decode","hit","drafts"].map(k=>`<th>${t("req."+k)}</th>`).join("")}</tr>`;
   for(const r of all.slice(0,14)) h+=`<tr><td><span class="tag" style="background:${r.color}"></span>${esc(r.name)}</td><td>${r.time?new Date(r.time*1000).toLocaleTimeString(I18N.locale):"–"}</td><td>${n(r.duration_s,1)} s</td><td>${big(r.prompt)}</td><td>${r.prompt?n((r.reused||0)/r.prompt*100)+" %":"–"}</td><td>${n(r.output)}</td><td>${big(r.prefill)}</td><td>${n(r.decode,1)}</td><td>${r.hit!=null?n(r.hit*100)+" %":"–"}</td><td>${r.drafts[1]?`${r.drafts[0]}/${r.drafts[1]}`:"–"}</td></tr>`;
@@ -741,6 +741,11 @@ const benchHost=id=>String(id).split("@").pop().replace(/:[^:]*$/,"");   // same
 // Display form of a node id. The id carries the host IP; with "hide IPs" on it shows the machine name (or
 // the masked host, same mask as ip()). The id itself stays the value of every request - only the text changes.
 function benchLabel(id){
+  // the engine id plus the GPU it runs on: benchmarks compare hardware, so the card belongs next to the id
+  const nd0=(LAST?.nodes||[]).find(d=>d&&d.id===String(id??"")), gpu=nd0&&(nd0.labels||{}).gpu;
+  return benchLabelBase(id)+(gpu?" · "+scrub(gpu):"");
+}
+function benchLabelBase(id){
   const s=String(id??""); if(!HIDE) return s;
   const at=s.indexOf("@"), svc=at>=0?s.slice(0,at+1):"", rest=at>=0?s.slice(at+1):s;
   const host=rest.replace(/:[^:]*$/,""), port=rest.slice(host.length);
@@ -941,17 +946,21 @@ function totals(nodes){
   const S=f=>H.reduce((a,d)=>a+(f(d)||0),0);
   const thr=d=>d.threads||1;
   const cpuW=S(d=>(d.cpu||0)*thr(d))/S(thr);
-  const label=d=>`<span class="tag" style="background:${colorOf(d)}"></span>${esc(d.machine||d.host)}`;
+  // Each graph is labelled with its own resource (labels from the server: auto-derived or set in the config), the
+  // machine name stays in the tooltip. Without a label the machine name is shown. Everything through scrub(): a
+  // machine without a name is its IP, which "Hide IPs" must mask here too.
+  const label=(d,k)=>{const full=scrub(d.machine||d.host), l=(d.labels||{})[k];
+    return `<span class="tag" style="background:${colorOf(d)}"></span><span title="${esc(l?scrub(l)+" — "+full:full)}">${esc(l?scrub(l):full)}</span>`;};
   // combined history: aligned from the end
   const comb=(f,mode)=>{const L=H.map(f).filter(a=>a&&a.length);if(!L.length)return[];const n0=Math.min(...L.map(a=>a.length));
     return Array.from({length:n0},(_,i)=>{const v=L.map(a=>+a[a.length-n0+i]||0);return mode==="w"?v.reduce((a,x,j)=>a+x*thr(H[j]),0)/S(thr):v.reduce((a,x)=>a+x,0)});};
   const col=(title,big,unit,p,rows,w,b,hist,hmax,hc)=>`<div><div class="hd"><span>${title}</span><b>${big} <small class="scope">${unit}</small></b></div>
     ${row(t("tot.total"),p,`${n(p,1)} %`,w,b)}${rows}${hist?`<div class="sp" style="margin-top:6px">${spark(hist,hc,hmax)}</div>`:""}</div>`;
   $("#total").innerHTML=`<div class="sec">${t("tot.title")} <span class="scope">${t("tot.scope",{m:H.length,g:S(d=>d.gpus.length),t:S(d=>d.threads)})}</span></div><div class="tot">
-   ${col(t("tot.vram"),`${gib(S(vU))} / ${gib(S(vT))}`,"GiB",pct(S(vU),S(vT)),H.map(d=>row(label(d),pct(vU(d),vT(d)),`${gib(vU(d))} / ${gib(vT(d))}`,97,99.5)).join(""),97,99.5)}
-   ${col(t("tot.ram"),`${gib(S(d=>d.ram_used))} / ${gib(S(d=>d.ram_total))}`,"GiB",pct(S(d=>d.ram_used),S(d=>d.ram_total)),H.map(d=>row(label(d),pct(d.ram_used,d.ram_total),`${gib(d.ram_used)} / ${gib(d.ram_total)}`,85,95)).join(""),85,95)}
-   ${col(t("tot.cpu"),n(cpuW,1),t("tot.cpu_unit"),cpuW,H.map(d=>row(label(d),d.cpu||0,`${n(d.cpu,1)} % · ${d.threads||"?"} T`,80,95)).join(""),80,95,comb(d=>d.history.cpu,"w"),100,"var(--info)")}
-   ${col(t("tot.power"),`${n(S(pW))} / ${n(S(pL))}`,"W",pct(S(pW),S(pL)),H.map(d=>row(label(d),pct(pW(d),pL(d)||pW(d)),`${n(pW(d))} / ${n(pL(d))} W · ${n(mx(d.gpus.map(g=>g.util||0)))} %`,90,99)).join(""),90,99,comb(d=>d.history.gpu_power,"s"),null,"var(--warn)")}
+   ${col(t("tot.vram"),`${gib(S(vU))} / ${gib(S(vT))}`,"GiB",pct(S(vU),S(vT)),H.map(d=>row(label(d,"gpu"),pct(vU(d),vT(d)),`${gib(vU(d))} / ${gib(vT(d))}`,97,99.5)).join(""),97,99.5)}
+   ${col(t("tot.ram"),`${gib(S(d=>d.ram_used))} / ${gib(S(d=>d.ram_total))}`,"GiB",pct(S(d=>d.ram_used),S(d=>d.ram_total)),H.map(d=>row(label(d,"ram"),pct(d.ram_used,d.ram_total),`${gib(d.ram_used)} / ${gib(d.ram_total)}`,85,95)).join(""),85,95)}
+   ${col(t("tot.cpu"),n(cpuW,1),t("tot.cpu_unit"),cpuW,H.map(d=>row(label(d,"cpu"),d.cpu||0,`${n(d.cpu,1)} % · ${d.threads||"?"} T`,80,95)).join(""),80,95,comb(d=>d.history.cpu,"w"),100,"var(--info)")}
+   ${col(t("tot.power"),`${n(S(pW))} / ${n(S(pL))}`,"W",pct(S(pW),S(pL)),H.map(d=>row(label(d,"gpu"),pct(pW(d),pL(d)||pW(d)),`${n(pW(d))} / ${n(pL(d))} W · ${n(mx(d.gpus.map(g=>g.util||0)))} %`,90,99)).join(""),90,99,comb(d=>d.history.gpu_power,"s"),null,"var(--warn)")}
   </div>`;
 }
 // Wallet tile: coins on the pool and their value now. The currency follows the language (de -> EUR, else USD).

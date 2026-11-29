@@ -43,7 +43,12 @@ python3 server.py            # <DASHBOARD_DIR> = any folder you like; creates co
 
 Then open `http://<machine>:8095/config` in a browser and enter:
 
-- **Machines** (IP, name, role) – engines are found automatically by port scan (`scan_ports`)
+- **Machines** (IP, name, role) – engines are found automatically by port scan (`scan_ports`). Optional
+  **labels** per machine for GPU, CPU and RAM: each graph is labelled with its own resource (VRAM and GPU power
+  with "2× RTX 3090", CPU with "i9-9900K", RAM with "128 GB") instead of the machine name, which stays in the
+  tooltip. Empty fields are derived from the hardware the machine reports (vendor words dropped, identical cards
+  counted, RAM rounded to the installed module size); the field shows the derived value as its placeholder.
+  Machines with the same label are told apart by a resource that differs ("Ryzen 9 7945HX · RTX 5090").
 - **API keys** or key files of the engines
 - **Engines** (display name, colour, UI path per service type)
 - **Other engines (detection)** – which third-party engines to look for (see below)
@@ -410,10 +415,10 @@ Measured on the author's machines (budget 5 min, all three in parallel): RTX 509
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 293 tests, standard library only
+python3 -m unittest discover tests      # 308 tests, standard library only
 ```
 
-292 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
+307 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
 phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
 suite covers. Test runs use placeholder values in `/tmp/<package>/`, never a copy of the
 production config with keys or a password hash, and they do not restart the service.

@@ -4,7 +4,7 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (293 tests)
+python3 -m unittest discover tests -v                      # whole suite (308 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
@@ -22,6 +22,7 @@ python3 -m unittest tests.test_engines -v                  # adapter suite only 
 | `test_bench_method.py` | 7 | measurement method 2: reasoning deltas end the prefill (fails under method 1), method in the stored conditions, comparison and best panel only for today's conditions, outdated best series replaced |
 | `test_suite.py` | 28 | std-v1 measurement: fixed conditions in the payload, per-kind exceptions, budget projection and skips, cheapest first, deep tests 3 runs, concurrency really parallel (barrier), cache pairs cold/warm, ctx skip, empty answer is no data, JSON validity, loads under `python3 -I` |
 | `test_suite_store.py` | 37 | std-v1 storage and runner: one row per run and test (dedup), latest stable median, tok/W only for tok/s, power with its reason, run slot shared with benchmarks, miner paused and always resumed, unknown miner state never acted on, budget clamp, route payloads, i18n keys |
+| `test_labels.py` | 15 | hardware labels: GPU/CPU name shortening (vendor words, generations, `w/`), installed RAM size, counted and mixed GPUs, the collector's placeholder is no label, config override and empty = automatic, ties told apart by a differing resource then a short name then a number, online engine as the source, removed machines leave the placeholders, apply_config stores trimmed non-empty overrides |
 
 Requirements: Python ≥ 3.12, no external packages (stdlib + `engines.py` from the project root;
 `tests/engines.py` registers one shared module instance, so start from the root).
@@ -29,7 +30,7 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **293 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
+Expected result: **308 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
 Unexpected Success (marker outdated) must be reported. The three T1 adapter bugs that were pinned here as
 expectedFailure are fixed now — the markers were removed when the patch was applied, so they must stay green.
 
