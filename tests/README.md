@@ -4,20 +4,24 @@
 
 ```bash
 cd ~/tools/cluster-dashboard
-python3 -m unittest discover tests -v                      # whole suite (195 tests)
+python3 -m unittest discover tests -v                      # whole suite (293 tests)
 python3 -m unittest tests.test_engines -v                  # adapter suite only (42 tests)
 ```
 
 | Module | Tests | Scope |
 |--------|------:|-------|
 | `test_engines.py` | 42 | detection + two polls per engine against the HTTP mocks |
-| `test_miner_state.py` | 22 | miner state rules: process name from config (a differently named miner was read as running while frozen), `running` is not taken from one status answer, share delta and GPU work decide mining, anti-flapping memory per host |
-| `test_wallet.py` | 20 | wallet balance (pool + chain explorer) + fiat value: validation, atomic units to coins, the address goes to the pool only, each source fails on its own, last good value kept with its age, status never carries the address, apply_config seam |
+| `test_miner_state.py` | 25 | miner state rules: process name from config (a differently named miner was read as running while frozen), `running` is not taken from one status answer, share delta and GPU work decide mining, anti-flapping memory per host |
+| `test_wallet.py` | 21 | wallet balance (pool + chain explorer) + fiat value: validation, atomic units to coins, the address goes to the pool only, each source fails on its own, last good value kept with its age, status never carries the address, apply_config seam |
 | `test_prom.py` | 27 | pure Prometheus helpers, `rates()`, `_finish()` |
 | `test_server_misc.py` | 13 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
 | `test_health_alerts.py` | 24 | health.py rules (offline/degraded/stuck, window cut), alerts.py transitions/delivery, import_config alert keys |
 | `test_bench_t1.py` | 43 | T1: p95 over 30 samples vs. hand-computed nearest rank, burst storage (UNIQUE incl. idx) and migration of an old DB, configurable p95_min_n, clamp, throttle codes; store seam points_between/p95_between, close/stats defined once; B1/B2: idle refusal, 429 on a parallel run, CSV round trip, export without node (400 + i18n), URL-decoded node ids on /api/bench*, /api/history, fresh idle poll instead of the cached snapshot, engine lost from discovery still refused |
+| `test_gate.py` | 22 | miner gate: busy pauses, sustained idle resumes, stop/start for ssh miners with the 300 s window, only own pauses resumed, operator stop not taken over, hand switch wins, held state survives a restart, release when the gate is off or the miner left the config, config save seam |
+| `test_bench_method.py` | 7 | measurement method 2: reasoning deltas end the prefill (fails under method 1), method in the stored conditions, comparison and best panel only for today's conditions, outdated best series replaced |
+| `test_suite.py` | 28 | std-v1 measurement: fixed conditions in the payload, per-kind exceptions, budget projection and skips, cheapest first, deep tests 3 runs, concurrency really parallel (barrier), cache pairs cold/warm, ctx skip, empty answer is no data, JSON validity, loads under `python3 -I` |
+| `test_suite_store.py` | 37 | std-v1 storage and runner: one row per run and test (dedup), latest stable median, tok/W only for tok/s, power with its reason, run slot shared with benchmarks, miner paused and always resumed, unknown miner state never acted on, budget clamp, route payloads, i18n keys |
 
 Requirements: Python ≥ 3.12, no external packages (stdlib + `engines.py` from the project root;
 `tests/engines.py` registers one shared module instance, so start from the root).
@@ -25,7 +29,7 @@ All mocks bind to `127.0.0.1` on a free random port; no real engine host is need
 `engines.TIMEOUT` is pinned (DT = 2.0 s) and the clock is faked between two polls, so rates are
 exactly `advance / DT`. `ResourceWarning`s on stderr (unclosed sockets) are unittest noise.
 
-Expected result: **195 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
+Expected result: **293 tests, OK, 1 expectedFailure** (`test_prom.py`, `_finish`). An ERROR, a plain FAIL or an
 Unexpected Success (marker outdated) must be reported. The three T1 adapter bugs that were pinned here as
 expectedFailure are fixed now — the markers were removed when the patch was applied, so they must stay green.
 

@@ -182,6 +182,8 @@ Health evaluation runs when `/api/all` is polled: without a client polling, no a
 - gzip only when the client asks for it (`q > 0`), `q=0` is respected.
 - Error log rotates at 1 MB with a lock; test runs with `--config` write into their own folder, not
   into the repo.
+- **Hide IPs** masks every address on the page - card lines, miner and health reasons, gate and benchmark
+  errors - and the wallet value; server-side screenshots always mask the wallet.
 
 ## Languages
 
@@ -234,6 +236,11 @@ expressed as commands.
 Miners are configured in the `miners` section of `config.json` (not in the web UI, because these
 entries execute commands). The key is the IP from `machines`.
 
+Everything miner-related (miner box, "miners active" tile, gate section on the config page) stays hidden
+until a configured miner has been **detected** - it answered with a usable state at least once since the
+dashboard started (running, off, paused or starting). Detection is sticky, so one SSH hiccup does not make
+the controls disappear; a machine without a miner shows nothing miner-related at all.
+
 Placeholders used below – replace them with your own folders:
 
 | Placeholder | Meaning |
@@ -285,6 +292,31 @@ Placeholders used below – replace them with your own folders:
 
 `"enabled": false` and `"note": "…"` hide a miner or show a note instead of the switch.
 
+### Miner gate (optional, off by default)
+
+The gate pauses the miner on a machine while an engine on that machine is working, and resumes it after a
+continuous idle window - so inference gets the full GPU and mining uses the idle time.
+
+```json
+"gate": { "enabled": true, "resume_after_s": 60, "pause_flag": "/run/miner.paused" }
+```
+
+- **Pause:** as soon as an engine on the machine has a request in flight (decided once per machine per
+  sampler round, over all its engines).
+- **Resume:** after `resume_after_s` of continuous idle (10–3600 s). A request in between restarts the window.
+- **How a miner is paused** depends on its kind: `systemd` miners get `SIGSTOP`/`SIGCONT` for the process
+  named in `"process"` (same user as the dashboard, no sudo; without a name nothing is guessed and the gate
+  reports `no_name`); `ssh` miners run their own `"pause"`/`"resume"` commands, or - when those are missing -
+  their `stop`/`start` commands, with a resume window of at least 300 s (restart cost, rig watchdog limit).
+- The gate only resumes miners it paused itself, never pauses a miner that is not running, gives way to the
+  dashboard switch (a manual start/stop makes it forget the machine) and never overrides `pause_flag`.
+- Which miners it holds paused survives a dashboard restart (`gate-state.json` next to the config). When the
+  gate is switched off, or a held miner is disabled or removed from the config, it is resumed.
+- The miner box shows the gate state and the last failed action with its reason.
+
+Limit: a stop done on the rig itself (outside the dashboard) is not seen; the idle window may start that
+miner again. A request that bypasses every engine the dashboard polls cannot pause anything.
+
 ### Watchdogs
 
 A watchdog restarts the miner when it crashes or hangs (process running, but API silent or hashrate
@@ -324,6 +356,43 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 > The Windows scripts have not been tested on a Windows machine yet; check them by hand before
 > production use (`schtasks /query /tn MinerWatchdog`, look at the log).
 
+## Benchmarks
+
+Benchmarks are stored separately from live telemetry (they never change a health state) and are compared
+only when their conditions match. Every request is streamed so TTFT can be measured.
+
+**Measurement method 2.** The first generated token - answer *or* reasoning (`reasoning_content` /
+`reasoning`) - ends the prefill. Counting only answer tokens put the whole thinking phase of a thinking model
+into TTFT and divided all tokens by the short answer window, which inflated decode (a weaker card showed
+twice the decode of a stronger one). The method is part of the stored conditions: runs of an older method are
+never compared with new ones, and an outdated best series is replaced by the first run of the current code.
+
+### Standard suite std-v1
+
+One button per engine runs a fixed test matrix under fixed conditions, so machines can be compared:
+
+- **Conditions in every request:** thinking off (`chat_template_kwargs.enable_thinking=false`), fixed output
+  length (`ignore_eos` + `max_tokens`), prompt cache off (`cache_prompt=false` plus a unique nonce prefix),
+  temperature 0. One discarded warm-up, then 5 measured runs (3 for deep context). Each test reports median,
+  p95 and the coefficient of variation; it is *stable* at cv ≤ 10 % with at least 3 values.
+- **Tests:** `ttft_short` (latency), `tg128` (decode), `tool_json` (latency + valid JSON with the asked keys),
+  `conc1` / `conc4` (requests really in parallel, completion tokens over the round's wall time), `pp512`,
+  `pp4k` (prefill), `cache_reuse` (TTFT of a cached vs. a cold request, per pair), `think` (thinking on),
+  `tg128_d16k` (decode behind 16k tokens of context). Extended, only on request: `pp32k`, `tg128_d64k`.
+- **Time budget:** 5, 15 or 30 minutes per engine (default 5). Tests run cheapest first; each test's duration
+  is projected from the rates already measured, and a test that does not fit is skipped with its projected
+  time - never started and cut off. Engines on different machines run in parallel.
+- **Miner:** with the gate off, a running miner on the machine is paused for the run and resumed afterwards
+  (only a pause this run made is undone; an unknown miner state is never acted on). With the gate on, the
+  gate handles it. The miner state is stored with every result.
+- **Power:** the average GPU power of the machine inside each test's own time window, and tok/W for the
+  tok/s tests. Missing samples stay empty with their reason, nothing is filled in.
+- The comparison shows the newest stable result per engine and test, marks unstable values, engines that
+  ignore "thinking off", invalid JSON and skipped tests with their reason.
+
+Measured on the author's machines (budget 5 min, all three in parallel): RTX 5090 60 s, RTX 5080 75 s,
+2× RTX 3090 with a partly offloaded model 195 s (three expensive tests skipped by the budget).
+
 ## Limits
 
 - Machines are polled in parallel (up to 64 at once); one round takes as long as the slowest
@@ -341,10 +410,10 @@ powershell -ExecutionPolicy Bypass -File install-miner-tasks.ps1 `
 ## Tests
 
 ```bash
-python3 -m unittest discover tests      # 195 tests, standard library only
+python3 -m unittest discover tests      # 293 tests, standard library only
 ```
 
-194 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
+292 pass, 1 is an expected failure documenting a known open bug (`_finish`: busy without a rate shows
 phase prefill, which needs a per-adapter flag). `tests/README.md` lists the open points and what each
 suite covers. Test runs use placeholder values in `/tmp/<package>/`, never a copy of the
 production config with keys or a password hash, and they do not restart the service.
