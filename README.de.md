@@ -331,7 +331,7 @@ python3 -m unittest discover tests      # 150 Tests, nur Standardbibliothek
 
 108 sind grün, 1 ist ein erwarteter Fehlschlag für einen dokumentierten offenen Bug (`_finish`: busy ohne
 Rate zeigt Phase prefill, was ein per-Adapter-Flag braucht). `tests/README.md` listet die offenen Punkte und
-was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/opencode/<paket>/`, nie eine Kopie der
+was die Suites decken. Testläufe nutzen Platzhalterwerte in `/tmp/<paket>/`, nie eine Kopie der
 Produktionsconfig mit Keys oder Passwort-Hash, und starten den Dienst nicht neu.
 
 ## Lizenz
