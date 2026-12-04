@@ -76,6 +76,22 @@ def ram_linux():
     return m["MemTotal"] - m.get("MemAvailable", m["MemFree"]), m["MemTotal"]
 
 
+def cpu_windows():
+    """CPU load from GetSystemTimes (idle/kernel/user); kernel time includes idle time."""
+    import ctypes
+    from ctypes import wintypes
+    idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return _CPU["pct"]
+    ft = lambda t: (t.dwHighDateTime << 32) | t.dwLowDateTime
+    i, total = ft(idle), ft(kernel) + ft(user)
+    p = _CPU["prev"]
+    _CPU["prev"] = (i, total)
+    if p and total > p[1]:
+        _CPU["pct"] = 100 * (1 - (i - p[0]) / (total - p[1]))
+    return _CPU["pct"]
+
+
 def cpu_name():
     if platform.system() == "Linux":
         try:
@@ -83,6 +99,13 @@ def cpu_name():
                 for ln in f:
                     if ln.startswith("model name"):
                         return ln.split(":", 1)[1].strip()
+        except OSError:
+            pass
+    elif os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
         except OSError:
             pass
     return platform.processor() or None
@@ -111,6 +134,7 @@ def snapshot():
             d["cpu"] = cpu_linux()
             d["ram_used"], d["ram_total"] = ram_linux()
         elif os.name == "nt":
+            d["cpu"] = cpu_windows()
             d["ram_used"], d["ram_total"] = ram_windows()
     except Exception:
         pass
@@ -148,5 +172,7 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if platform.system() == "Linux":
         cpu_linux()                       # first sample as baseline
+    elif os.name == "nt":
+        cpu_windows()
     print(f"gpu-agent auf :{a.port}", flush=True)
     ThreadingHTTPServer((a.bind, a.port), H).serve_forever()
