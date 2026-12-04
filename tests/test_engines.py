@@ -296,8 +296,24 @@ class LlamacppTests(EngineCase):
         # (seconds counter advanced by n*factor instead of n/factor), not from engines.py:221-222.
         first, second = self.poll_twice(advance=20)
         self.assertAlmostEqual(second["live_tok_s"], 3.0)
-        self.assertAlmostEqual(second["totals"]["reuse_pct"], (60 + 20) / (400 + 20) * 100)
+        # llama.cpp's prompt_tokens_total excludes cached tokens: reuse = cached / (processed + cached)
+        self.assertAlmostEqual(second["totals"]["reuse_pct"], (60 + 20) / ((400 + 20) + (60 + 20)) * 100)
         self.assertEqual(second["state"], "busy")
+
+    def test_prompt_total_includes_cached_and_reuse_stays_below_100(self):
+        first, second = self.poll_twice(advance=20)
+        t = second["totals"]
+        self.assertEqual(t["prompt"], (400 + 20) + (60 + 20))
+        self.assertEqual(t["reused"], 60 + 20)
+        self.assertLessEqual(t["reuse_pct"], 100)
+
+    def test_mtp_draft_counters_use_llamacpp_names(self):
+        # llama-server exports spec_decode_num_{draft,accepted}_tokens_total
+        first, second = self.poll_twice(advance=20)
+        t = second["totals"]
+        self.assertEqual(t["drafts_offered"], 200)
+        self.assertEqual(t["drafts_accepted"], 144)
+        self.assertAlmostEqual(t["draft_acc_pct"], 72.0)
 
 
 class TabbyapiTests(EngineCase):

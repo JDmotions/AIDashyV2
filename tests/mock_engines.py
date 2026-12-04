@@ -239,6 +239,8 @@ ENGINES = {
                 f"llamacpp:prompt_tokens_cached_total {m.counters['cached']}",
                 "llamacpp:requests_processing 1",
                 f"llamacpp:requests_total {m.counters['requests']}",
+                "llamacpp:spec_decode_num_draft_tokens_total 200",
+                "llamacpp:spec_decode_num_accepted_tokens_total 144",
             ]),
         },
     },

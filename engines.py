@@ -455,9 +455,18 @@ def _prom_family(d, P, srv, pre):
     pt, gen = psum(P, pre + "prompt_tokens_total"), psum(P, pre + "tokens_predicted_total")
     ps, gs = psum(P, pre + "prompt_seconds_total"), psum(P, pre + "tokens_predicted_seconds_total")
     cached = psum(P, pre + "prompt_tokens_cached_total")
-    _counter_totals(d, pt, gen, psum(P, pre + "requests_total"), ps, gs, cached)
-    acc, off = psum(P, pre + "spec_decode_accepted_tokens_total", pre + "n_drafted_accepted_total"), \
-        psum(P, pre + "spec_decode_draft_tokens_total", pre + "n_drafted_total")
+    # llama.cpp: prompt_tokens_total EXCLUDES cached tokens ("excluding cached tokens" in its HELP text),
+    # so the prompt total is processed + cached and reuse is cached / (processed + cached).
+    # prefill_avg stays processed tokens per prompt second (cached tokens cost no compute).
+    excl_cached = pre == "llamacpp:" and cached is not None and pt is not None
+    total = pt + cached if excl_cached else pt
+    _counter_totals(d, total, gen, psum(P, pre + "requests_total"), ps, gs, cached)
+    if excl_cached and ps:
+        d["totals"]["prefill_avg"] = pt / ps
+    acc, off = psum(P, pre + "spec_decode_accepted_tokens_total", pre + "spec_decode_num_accepted_tokens_total",
+                    pre + "n_drafted_accepted_total"), \
+        psum(P, pre + "spec_decode_draft_tokens_total", pre + "spec_decode_num_draft_tokens_total",
+             pre + "n_drafted_total")
     if off:
         d["totals"].update(drafts_offered=off, drafts_accepted=acc, draft_acc_pct=(acc or 0) / off * 100)
     r = rates(d["id"], {"gen": gen, "pt": pt, "gs": gs, "ps": ps})
