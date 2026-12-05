@@ -745,31 +745,46 @@ def gpu_agent(host):
 
 def fill_hardware(machine, nodes):
     """Third-party engines report no hardware. Take values from our own engine server on the same host,
-    otherwise from the GPU agent."""
-    need = [d for d in nodes if d.get("online") and d.get("adapter") and not d.get("gpus")]
-    if not need:
+    otherwise from the GPU agent.
+
+    When the machine runs the GPU agent, its host RAM and CPU win on every node of the machine: an engine
+    in a VM or container (Basalt in WSL 2, a Docker engine) reports the guest's RAM limit and CPU load,
+    the agent measures the host OS. GPU values stay the engine's own (a guest sees the real cards)."""
+    online = [d for d in nodes if d.get("online")]
+    if not online:
         return
-    donor = next((d for d in nodes if d.get("online") and not d.get("adapter") and d.get("gpus")), None)
-    if donor:
-        hw = {k: donor.get(k) for k in ("gpus", "cpu", "cpu_name", "threads", "driver", "cuda", "ram_used", "ram_total")}
-        hist = {k: (donor.get("history") or {}).get(k, []) for k in ("cpu", "gpu_util", "gpu_temp", "gpu_power")}
-        src = donor.get("name")
-    else:
-        a = gpu_agent(machine["host"])
-        if not a:
-            return
-        hw = {k: a.get(k) for k in ("gpus", "cpu", "cpu_name", "threads", "driver", "cuda", "ram_used", "ram_total")}
+    a = gpu_agent(machine["host"])
+    ah = None
+    if a:
         g = a.get("gpus") or []
-        h = engines.push_hist("agent@" + machine["host"], cpu=a.get("cpu"),
-                              gpu_util=sum(x.get("util") or 0 for x in g) / len(g) if g else 0,
-                              gpu_temp=max((x.get("temp") or 0) for x in g) if g else 0,
-                              gpu_power=sum(x.get("power") or 0 for x in g))
-        hist = {k: h[k] for k in ("cpu", "gpu_util", "gpu_temp", "gpu_power")}
-        src = "gpu-agent"
-    for d in need:
-        d.update(hw)
-        d["history"] = {**d.get("history", {}), **hist}
-        d["hw_source"] = src
+        ah = engines.push_hist("agent@" + machine["host"], cpu=a.get("cpu"),
+                               gpu_util=sum(x.get("util") or 0 for x in g) / len(g) if g else 0,
+                               gpu_temp=max((x.get("temp") or 0) for x in g) if g else 0,
+                               gpu_power=sum(x.get("power") or 0 for x in g))
+    need = [d for d in online if d.get("adapter") and not d.get("gpus")]
+    if need:
+        donor = next((d for d in online if not d.get("adapter") and d.get("gpus")), None)
+        hw = hist = src = None
+        if donor:
+            hw = {k: donor.get(k) for k in ("gpus", "cpu", "cpu_name", "threads", "driver", "cuda", "ram_used", "ram_total")}
+            hist = {k: (donor.get("history") or {}).get(k, []) for k in ("cpu", "gpu_util", "gpu_temp", "gpu_power")}
+            src = donor.get("name")
+        elif a:
+            hw = {k: a.get(k) for k in ("gpus", "cpu", "cpu_name", "threads", "driver", "cuda", "ram_used", "ram_total")}
+            hist = {k: ah[k] for k in ("cpu", "gpu_util", "gpu_temp", "gpu_power")}
+            src = "gpu-agent"
+        if hw:
+            for d in need:
+                d.update(hw)
+                d["history"] = {**d.get("history", {}), **hist}
+                d["hw_source"] = src
+    if a:
+        host = {k: a[k] for k in ("cpu", "ram_used", "ram_total") if a.get(k) is not None}
+        for d in online:
+            d.update(host)
+            if "cpu" in host:
+                d["history"] = {**d.get("history", {}), "cpu": ah["cpu"]}
+            d["host_source"] = "gpu-agent"
 
 
 def _alive(srv):

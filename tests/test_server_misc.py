@@ -134,5 +134,57 @@ class ScanPortsTests(unittest.TestCase):
         self.assertEqual(server.scan_ports(cfg), [1234])
 
 
+class FillHardwareHostTests(unittest.TestCase):
+    """The GPU agent's host RAM/CPU win over an engine that runs in a VM (Basalt in WSL 2)."""
+
+    AGENT = {"gpus": [{"index": 0, "name": "RTX 5090", "util": 10, "temp": 40, "power": 100,
+                       "mem_used": 1, "mem_total": 2}],
+             "cpu": 20.0, "cpu_name": "Ryzen", "ram_used": 70e9, "ram_total": 95e9}
+
+    def setUp(self):
+        self.saved = server.gpu_agent, server.engines
+        server.engines = sys.modules["engines"]          # the real module (push_hist), not the tests shim
+
+    def tearDown(self):
+        server.gpu_agent, server.engines = self.saved
+
+    def native(self, host):
+        return {"id": f"basalt@{host}:8085", "online": True, "adapter": None,
+                "gpus": [{"name": "RTX 5090 (engine)"}], "cpu": 0.1, "ram_used": 30e9, "ram_total": 46e9,
+                "history": {"cpu": [0.1], "tok_s": [5]}}
+
+    def test_agent_host_values_override_a_guest_engine(self):
+        server.gpu_agent = lambda host: self.AGENT
+        d = self.native("10.0.0.6")
+        server.fill_hardware({"host": "10.0.0.6"}, [d])
+        self.assertEqual((d["ram_used"], d["ram_total"], d["cpu"]), (70e9, 95e9, 20.0))
+        self.assertEqual(d["gpus"], [{"name": "RTX 5090 (engine)"}])     # GPUs stay the engine's
+        self.assertEqual(d["history"]["tok_s"], [5])                     # other series untouched
+        self.assertEqual(d["history"]["cpu"][-1], 20.0)
+        self.assertEqual(d["host_source"], "gpu-agent")
+
+    def test_without_agent_the_engine_values_stay(self):
+        server.gpu_agent = lambda host: None
+        d = self.native("10.0.0.7")
+        server.fill_hardware({"host": "10.0.0.7"}, [d])
+        self.assertEqual((d["ram_used"], d["ram_total"], d["cpu"]), (30e9, 46e9, 0.1))
+        self.assertNotIn("host_source", d)
+
+    def test_adapter_without_hardware_still_gets_the_agent(self):
+        server.gpu_agent = lambda host: self.AGENT
+        d = {"id": "llamacpp@10.0.0.8:8082", "online": True, "adapter": "llamacpp", "gpus": [], "history": {}}
+        server.fill_hardware({"host": "10.0.0.8"}, [d])
+        self.assertEqual(d["gpus"], self.AGENT["gpus"])
+        self.assertEqual(d["hw_source"], "gpu-agent")
+        self.assertEqual(d["ram_total"], 95e9)
+
+    def test_agent_without_cpu_keeps_the_engine_cpu(self):
+        server.gpu_agent = lambda host: {**self.AGENT, "cpu": None}
+        d = self.native("10.0.0.9")
+        server.fill_hardware({"host": "10.0.0.9"}, [d])
+        self.assertEqual(d["cpu"], 0.1)
+        self.assertEqual(d["ram_total"], 95e9)
+
+
 if __name__ == "__main__":
     unittest.main()
