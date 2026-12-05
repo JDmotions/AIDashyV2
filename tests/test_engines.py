@@ -549,5 +549,72 @@ class SchemaInvariantTests(unittest.TestCase):
         self.assertEqual(len(d["history"]["tok_s"]), 60)
 
 
+def _slot(sid, task, busy, prompt=0, cache=0, processed=0, dec=0):
+    return {"id": sid, "id_task": task, "is_processing": busy, "n_prompt_tokens": prompt,
+            "n_prompt_tokens_cache": cache, "n_prompt_tokens_processed": processed,
+            "next_token": [{"n_decoded": dec}]}
+
+
+class SlotRequestTests(unittest.TestCase):
+    """llama.cpp has no request log; _slot_requests estimates rows from /slots across polls."""
+
+    def setUp(self):
+        self.key = f"test-{self.id()}"
+        engines.SLOT_TRACK.pop(self.key, None)
+
+    def run_polls(self, polls):
+        out = []
+        for t, slots in polls:
+            out = engines._slot_requests(self.key, slots, t)
+        return out
+
+    def test_task_finishes_when_slot_goes_idle(self):
+        rows = self.run_polls([
+            (100.0, [_slot(0, 7, True, prompt=1000, cache=800, processed=0)]),     # prefill
+            (101.0, [_slot(0, 7, True, prompt=1000, cache=800, processed=200, dec=10)]),
+            (103.0, [_slot(0, 7, True, prompt=1000, cache=800, processed=200, dec=110)]),
+            (104.0, [_slot(0, 7, False)]),                                           # counters reset
+        ])
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertTrue(r["est"])
+        self.assertEqual((r["time"], r["duration_s"]), (100.0, 3.0))
+        self.assertEqual((r["prompt"], r["reused"], r["output"]), (1000, 800, 110))
+        self.assertAlmostEqual(r["prefill"], 200.0)     # 200 new tokens in 1 s
+        self.assertAlmostEqual(r["decode"], 50.0)       # 100 tokens in 2 s after the first decode
+        self.assertEqual(r["drafts"], [None, None])
+
+    def test_task_change_on_a_busy_slot_finishes_the_old_task(self):
+        rows = self.run_polls([
+            (10.0, [_slot(0, 1, True, prompt=50, dec=5)]),
+            (11.0, [_slot(0, 2, True, prompt=80, dec=3)]),      # next task started between polls
+            (12.0, [_slot(0, 2, False)]),
+        ])
+        self.assertEqual([r["prompt"] for r in rows], [80, 50])  # newest first
+
+    def test_parallel_slots_are_tracked_separately(self):
+        rows = self.run_polls([
+            (1.0, [_slot(0, 1, True, prompt=10, dec=1), _slot(1, 2, True, prompt=20, dec=1)]),
+            (2.0, [_slot(0, 1, False), _slot(1, 2, True, prompt=20, dec=9)]),
+        ])
+        self.assertEqual([r["prompt"] for r in rows], [10])
+        rows = self.run_polls([(3.0, [_slot(0, 1, False), _slot(1, 2, False)])])
+        self.assertEqual([r["prompt"] for r in rows], [20, 10])
+
+    def test_idle_slots_alone_produce_no_rows_and_rates_stay_none_without_decode(self):
+        self.assertEqual(self.run_polls([(1.0, [_slot(0, 5, False)]), (2.0, [_slot(0, 5, False)])]), [])
+        rows = self.run_polls([(3.0, [_slot(0, 6, True, prompt=99)]), (4.0, [_slot(0, 6, False)])])
+        self.assertIsNone(rows[0]["decode"])
+        self.assertIsNone(rows[0]["prefill"])
+
+    def test_ring_keeps_the_newest_rows(self):
+        polls = []
+        for i in range(engines.SLOT_KEEP + 5):
+            polls += [(2 * i, [_slot(0, i, True, prompt=i + 1)]), (2 * i + 1, [_slot(0, i, False)])]
+        rows = self.run_polls(polls)
+        self.assertEqual(len(rows), engines.SLOT_KEEP)
+        self.assertEqual(rows[0]["prompt"], engines.SLOT_KEEP + 5)
+
+
 if __name__ == "__main__":
     unittest.main()

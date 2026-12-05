@@ -478,6 +478,62 @@ def _prom_family(d, P, srv, pre):
     return running, dec, pf
 
 
+SLOT_TRACK = {}      # server key -> {"slots": {slot_id: state}, "done": deque of finished requests}
+SLOT_LOCK = threading.Lock()
+SLOT_KEEP = 20
+
+
+def _slot_requests(key, slots, now):
+    """Estimated per-request rows for llama.cpp, which keeps no request log of its own.
+
+    /slots shows the running task of each slot (id_task, prompt/cache/processed tokens, n_decoded) and
+    resets the counters when the slot goes idle. Followed across polls, a task ends when its slot goes
+    idle or shows another id_task. Exact: prompt and cached tokens. Estimated (poll granularity, about
+    one poll interval): duration, output tokens, prefill and decode rates. Tasks shorter than one poll
+    are not seen at all. Rows carry est=True. Returns the finished rows, newest first."""
+    with SLOT_LOCK:
+        st = SLOT_TRACK.setdefault(key, {"slots": {}, "done": deque(maxlen=SLOT_KEEP)})
+        seen = set()
+        for s in slots if isinstance(slots, list) else []:
+            if not isinstance(s, dict) or s.get("id") is None:
+                continue
+            sid, task, busy = s["id"], s.get("id_task"), bool(s.get("is_processing"))
+            seen.add(sid)
+            cur = st["slots"].get(sid)
+            if cur and (not busy or cur["task"] != task):
+                st["done"].appendleft(_slot_row(st["slots"].pop(sid)))
+                cur = None
+            if not busy:
+                continue
+            nt = (s.get("next_token") or [{}])[0] or {}
+            dec = nt.get("n_decoded") or 0
+            if cur is None:
+                cur = st["slots"][sid] = {"task": task, "t0": now, "t_dec": None, "dec0": 0,
+                                          "prompt": 0, "cache": 0, "processed": 0, "dec": 0, "last": now}
+            cur["prompt"] = max(cur["prompt"], s.get("n_prompt_tokens") or 0)
+            cur["cache"] = max(cur["cache"], s.get("n_prompt_tokens_cache") or 0)
+            cur["processed"] = max(cur["processed"], s.get("n_prompt_tokens_processed") or 0)
+            if dec and cur["t_dec"] is None:
+                cur["t_dec"], cur["dec0"] = now, dec
+            cur["dec"] = max(cur["dec"], dec)
+            cur["last"] = now
+        for sid in [x for x in st["slots"] if x not in seen]:       # slot vanished (restart, fewer slots)
+            st["done"].appendleft(_slot_row(st["slots"].pop(sid)))
+        return list(st["done"])
+
+
+def _slot_row(c):
+    dur = max(c["last"] - c["t0"], 0.0)
+    pre_s = (c["t_dec"] - c["t0"]) if c["t_dec"] is not None else None
+    dec_s = (c["last"] - c["t_dec"]) if c["t_dec"] is not None else None
+    new = c["processed"] or max(c["prompt"] - c["cache"], 0)
+    return {"time": c["t0"], "duration_s": round(dur, 1), "finish": None, "est": True,
+            "prompt": c["prompt"] or None, "reused": c["cache"], "output": c["dec"],
+            "prefill": round(new / pre_s, 1) if pre_s and pre_s > 0 and new else None,
+            "decode": round((c["dec"] - c["dec0"]) / dec_s, 1) if dec_s and dec_s > 0 and c["dec"] > c["dec0"] else None,
+            "hit": None, "drafts": [None, None]}
+
+
 def poll_llamacpp(srv, pub):
     u, k = srv["url"], srv.get("key")
     d = blank(pub, "llama.cpp")
@@ -492,6 +548,9 @@ def poll_llamacpp(srv, pub):
     busy_slots = sum(1 for s in slots if isinstance(s, dict) and s.get("is_processing")) if isinstance(slots, list) else 0
     if isinstance(slots, list):
         d["speculation"] = [f"{len(slots)} Slots"]
+        d["requests"] = _slot_requests(pub["id"], slots, time.time())
+        if d["requests"]:
+            d["last_request_at"] = d["requests"][0]["time"]
     text, _ = _try(u, "/metrics", [k] if k else [], raw=True)
     P = parse_prom(text) if text else {}
     running, dec, pf = _prom_family(d, P, srv, "llamacpp:") if P else (0, None, None)

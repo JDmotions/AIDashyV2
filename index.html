@@ -513,7 +513,7 @@ function requests(nodes){
   const all=[];for(const d of nodes) if(d.online) for(const r of d.requests) all.push({...r,color:colorOf(d),name:d.name+" @ "+scrub((d.labels||{}).gpu||d.machine||"")});
   all.sort((a,b)=>(b.time||0)-(a.time||0));
   let h=`<tr>${["node","time","duration","prompt","reuse","out","prefill","decode","hit","drafts"].map(k=>`<th>${t("req."+k)}</th>`).join("")}</tr>`;
-  for(const r of all.slice(0,14)) h+=`<tr><td><span class="tag" style="background:${r.color}"></span>${esc(r.name)}</td><td>${r.time?new Date(r.time*1000).toLocaleTimeString(I18N.locale):"–"}</td><td>${n(r.duration_s,1)} s</td><td>${big(r.prompt)}</td><td>${r.prompt?n((r.reused||0)/r.prompt*100)+" %":"–"}</td><td>${n(r.output)}</td><td>${big(r.prefill)}</td><td>${n(r.decode,1)}</td><td>${r.hit!=null?n(r.hit*100)+" %":"–"}</td><td>${r.drafts[1]?`${r.drafts[0]}/${r.drafts[1]}`:"–"}</td></tr>`;
+  for(const r of all.slice(0,14)) h+=`<tr><td><span class="tag" style="background:${r.color}"></span>${esc(r.name)}</td><td>${r.time?new Date(r.time*1000).toLocaleTimeString(I18N.locale):"–"}</td><td${r.est?' title="estimated from /slots"':''}>${r.est?"≈ ":""}${n(r.duration_s,1)} s</td><td>${big(r.prompt)}</td><td>${r.prompt?n((r.reused||0)/r.prompt*100)+" %":"–"}</td><td>${n(r.output)}</td><td>${big(r.prefill)}</td><td>${n(r.decode,1)}</td><td>${r.hit!=null?n(r.hit*100)+" %":"–"}</td><td>${r.drafts[1]?`${r.drafts[0]}/${r.drafts[1]}`:"–"}</td></tr>`;
   $("#reqs").innerHTML=h;
 }
 
