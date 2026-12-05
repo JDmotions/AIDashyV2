@@ -36,7 +36,8 @@ def gpus():
         return [], None
     try:
         out = subprocess.run([smi, f"--query-gpu={FIELDS}", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=5).stdout
+                             capture_output=True, text=True, timeout=5,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     except Exception:
         return [], None
     res, driver = [], None
