@@ -549,8 +549,12 @@ class SchemaInvariantTests(unittest.TestCase):
         self.assertEqual(len(d["history"]["tok_s"]), 60)
 
 
-def _slot(sid, task, busy, prompt=0, cache=0, processed=0, dec=0):
-    return {"id": sid, "id_task": task, "is_processing": busy, "n_prompt_tokens": prompt,
+def _slot(sid, task, busy, prompt=0, cache=0, processed=None, dec=0):
+    # Real llama-server: n_prompt_tokens = prompt + tokens generated so far (grows while decoding);
+    # the prompt length is n_prompt_tokens_processed + n_prompt_tokens_cache.
+    if processed is None:
+        processed = max(prompt - cache, 0)
+    return {"id": sid, "id_task": task, "is_processing": busy, "n_prompt_tokens": prompt + dec,
             "n_prompt_tokens_cache": cache, "n_prompt_tokens_processed": processed,
             "next_token": [{"n_decoded": dec}]}
 
@@ -614,6 +618,15 @@ class SlotRequestTests(unittest.TestCase):
         rows = self.run_polls(polls)
         self.assertEqual(len(rows), engines.SLOT_KEEP)
         self.assertEqual(rows[0]["prompt"], engines.SLOT_KEEP + 5)
+
+    def test_prompt_is_processed_plus_cached_not_the_growing_n_prompt_tokens(self):
+        # values seen on a live llama-server b12977: prompt_n=29, cache_n=13 -> 42 prompt tokens
+        rows = self.run_polls([
+            (0.0, [_slot(2, 9, True, prompt=42, cache=13, processed=29, dec=65)]),
+            (1.0, [_slot(2, 9, True, prompt=42, cache=13, processed=29, dec=634)]),
+            (2.0, [_slot(2, 9, False)]),
+        ])
+        self.assertEqual((rows[0]["prompt"], rows[0]["reused"], rows[0]["output"]), (42, 13, 634))
 
 
 if __name__ == "__main__":

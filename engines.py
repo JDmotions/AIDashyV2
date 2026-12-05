@@ -510,9 +510,11 @@ def _slot_requests(key, slots, now):
             if cur is None:
                 cur = st["slots"][sid] = {"task": task, "t0": now, "t_dec": None, "dec0": 0,
                                           "prompt": 0, "cache": 0, "processed": 0, "dec": 0, "last": now}
-            cur["prompt"] = max(cur["prompt"], s.get("n_prompt_tokens") or 0)
+            # n_prompt_tokens grows with every generated token (prompt + output so far), so the prompt
+            # length is processed + cached, matching the server's own timings (prompt_n + cache_n).
             cur["cache"] = max(cur["cache"], s.get("n_prompt_tokens_cache") or 0)
             cur["processed"] = max(cur["processed"], s.get("n_prompt_tokens_processed") or 0)
+            cur["prompt"] = cur["processed"] + cur["cache"]
             if dec and cur["t_dec"] is None:
                 cur["t_dec"], cur["dec0"] = now, dec
             cur["dec"] = max(cur["dec"], dec)
@@ -526,7 +528,7 @@ def _slot_row(c):
     dur = max(c["last"] - c["t0"], 0.0)
     pre_s = (c["t_dec"] - c["t0"]) if c["t_dec"] is not None else None
     dec_s = (c["last"] - c["t_dec"]) if c["t_dec"] is not None else None
-    new = c["processed"] or max(c["prompt"] - c["cache"], 0)
+    new = c["processed"]
     return {"time": c["t0"], "duration_s": round(dur, 1), "finish": None, "est": True,
             "prompt": c["prompt"] or None, "reused": c["cache"], "output": c["dec"],
             "prefill": round(new / pre_s, 1) if pre_s and pre_s > 0 and new else None,
