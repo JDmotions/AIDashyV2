@@ -85,6 +85,8 @@ button:hover{color:var(--ink);border-color:var(--accent)}
 .miner{display:flex;align-items:center;gap:10px;background:var(--inset);border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin:10px 0;font-size:12.5px}
 .miner .mi{flex:1;color:var(--muted);font-family:var(--mono);font-size:11.5px}
 .miner .mi b{color:var(--soft);font-weight:500}
+.modebar .opts{display:flex;gap:6px;flex-wrap:wrap}
+.modebar button.cur{background:var(--accent);border-color:var(--accent);color:var(--bg,#111);opacity:1}
 .sw{position:relative;width:42px;height:24px;border-radius:99px;background:var(--track);border:none;padding:0;cursor:pointer;flex:none;transition:background .2s}
 .sw::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .2s}
 .sw.on{background:var(--warn)} .sw.on::after{left:21px}
@@ -304,6 +306,7 @@ body.th-grad table th,body.th-img table th,body.th-cus table th{background:trans
 <main>
   <div class="card" id="kpiCard" style="--nc:var(--accent)"></div>
   <div class="card total" id="total" style="--nc:var(--accent);margin-bottom:16px"></div>
+  <div id="modes"></div>
   <div class="grid" id="nodes"></div>
   <div class="grid wide" id="wide">
     <div class="card" style="--nc:var(--accent)"><div class="sec"><span data-i18n="sec.compare"></span> <span class="scope" data-i18n="sec.compare_hint"></span></div><table id="cmp"></table></div>
@@ -410,6 +413,26 @@ async function minerToggle(host,action,btn){
 }
 // delegated on #nodes (re-rendered cards keep working): host/action ride in data-attributes,
 // no inline handler string to break out of even with a single quote in the server-provided host
+// GPU mode switch per machine (modes.py, /api/all -> modes). Always visible above the cards: while a machine
+// switches, its engine is down and its card is gone, so the switch cannot live inside the card.
+function modesBar(ms){
+  if(DEMO||!ms) return "";
+  return Object.entries(ms).map(([host,m])=>{
+    const lab=id=>(m.options.find(o=>o.id===id)||{}).label||id;
+    const info=m.busy?t("mode.switching",{mode:lab(m.busy)}):m.current==="off"?t("mode.off"):m.current?t("mode.current",{mode:lab(m.current)}):t(m.error||"mode.no_status");
+    const fail=m.last&&!m.last.ok&&!m.busy?` · <span style="color:var(--bad)">${esc(t("mode.last_failed",{mode:lab(m.last.mode)}))}</span>`:"";
+    const btns=m.options.map(o=>`<button data-mhost="${esc(host)}" data-mode="${esc(o.id)}" class="${o.id===m.current?"cur":""}" ${m.busy||o.id===m.current?"disabled":""}>${esc(o.label)}</button>`).join("");
+    return `<div class="miner modebar"><span>${esc(t("mode.title"))} · ${esc(scrub(m.label))}</span><div class="mi">${esc(info)}${fail}</div><div class="opts">${btns}</div></div>`;
+  }).join("");
+}
+$("#modes").addEventListener("click",async e=>{const b=e.target.closest("button[data-mode]"); if(!b||b.disabled) return;
+  const host=b.dataset.mhost, mode=b.dataset.mode, m=LAST.modes[host];
+  if(!confirm(t("mode.confirm",{name:m.label,mode:b.textContent}))) return;
+  LAST.modes[host]={...m,busy:mode}; render();
+  try{const r=await fetch("api/mode",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({host,mode})});
+    const d=await r.json(); if(d.modes) LAST.modes=d.modes; render(); if(!d.ok) alert(t("mode.failed",{err:d.error}));
+  }catch(x){alert(t("mode.failed",{err:String(x)}));}
+});
 $("#nodes").addEventListener("click",e=>{const b=e.target.closest("button.sw[data-host]");if(b&&!b.disabled)minerToggle(b.dataset.host,b.dataset.action,b);});
 const isBusy=d=>d.online&&(d.state&&d.state!=="idle"&&d.state!=="loaded"||d.in_flight>0||d.phase);
 
@@ -1007,6 +1030,7 @@ function snapshot(){
   a.download="cluster-snapshot-"+new Date().toISOString().replace(/[:.]/g,"-").slice(0,19)+".json";a.click();URL.revokeObjectURL(a.href);
 }
 function render(){ if(!LAST) return; const d=LAST; SHOWN_MINER=new Set();
+  $("#modes").innerHTML=modesBar(d.modes);
   $("#nodes").innerHTML=d.nodes.map(card).join(""); totals(d.nodes); kpis(d.nodes); compare(d.nodes); requests(d.nodes); renderBench();
   applyTabs();
   $("#bIp").textContent=HIDE?t("btn.ip_show"):t("btn.ip_hide");

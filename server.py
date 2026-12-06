@@ -258,6 +258,16 @@ try:
 except Exception:
     globals()["wallet"] = None
 
+# modes.py: GPU mode switch per machine (e.g. pc-76: GLM crosscheck OR Qwen4). The commands come only from the
+# config file (key "modes"); a request names a host and an option id. Missing or broken modes.py cannot break
+# the request path - the feature is then simply absent.
+try:
+    _mspec = _ilu.spec_from_file_location("modes", ROOT / "modes.py")
+    globals()["modes"] = _ilu.module_from_spec(_mspec)
+    _mspec.loader.exec_module(globals()["modes"])
+except Exception:
+    globals()["modes"] = None
+
 # gate.py: the miner gate inside the project. Local miners get SIGSTOP/SIGCONT without sudo (the miner runs as
 # the dashboard user); ssh miners run their configured commands. A failed action is reported with its cause
 # instead of claiming a pause. Missing or broken gate.py cannot break the request path.
@@ -2034,6 +2044,16 @@ def miner_action(host, action):
 
 
 
+def modes_cfg():
+    """The validated "modes" block of the config file ({} when absent or modes.py is missing)."""
+    if modes is None or not CFG.get("modes"):
+        return {}
+    clean, errs = modes.validate(CFG.get("modes"))
+    if errs:
+        log_error(f"modes config: {errs}")
+    return clean
+
+
 # ---------------------------------------------------------------- Login (for the Cloudflare tunnel)
 import hashlib
 import hmac
@@ -2828,6 +2848,8 @@ class H(BaseHTTPRequestHandler):
             d = collect_all()
             d["poll_s"] = CFG.get("poll_s", 2)
             d["miners"] = miner_status()
+            if modes is not None and CFG.get("modes"):
+                d["modes"] = modes.status(modes_cfg(), ROOT, log_error)
             if gate is not None:
                 d["gate"] = {h: gate.status(h, gate_cfg(CFG), m) for h, m in (CFG.get("miners") or {}).items()}
             if wallet is not None:
@@ -2955,6 +2977,22 @@ class H(BaseHTTPRequestHandler):
             self._log_cfg("import", ok)
             return self._json(200 if ok else 400, {"ok": ok, ("notes" if ok else "errors"): (notes if ok else msgs),
                                                    "config": public_config()})
+        if p == "/api/mode":
+            # GPU mode switch (modes.py). Same guards as every POST route above (host allow list, login, Origin);
+            # host and mode are only looked up in the config file, never passed to a command.
+            host, mode = str(body.get("host", ""))[:120], str(body.get("mode", ""))[:40]
+            if modes is None:
+                return self._json(503, {"ok": False, "error": self._tr(M("mode.unknown"))})
+            ok, key = modes.switch(host, mode, modes_cfg(), ROOT, log_error)
+            try:
+                with open(ROOT / "mode-actions.log", "a") as f:
+                    f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {mode} {host} ok={ok} {key} from={self._client()}'
+                            f'{" (Tunnel)" if self._via_tunnel() else ""}\n')
+            except Exception:
+                pass
+            return self._json(202 if ok else (409 if key == "mode.busy" else 400),
+                              {"ok": ok, "error": "" if ok else self._tr(M(key)),
+                               "modes": modes.status(modes_cfg(), ROOT, log_error)})
         if p == "/api/miner":
             host, action = str(body.get("host", "")), str(body.get("action", ""))
             ok, res = miner_action(host, action)
