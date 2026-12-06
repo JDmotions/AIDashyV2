@@ -111,6 +111,47 @@ class ModesTests(unittest.TestCase):
         self.assertNotIn("/opt/llm-mode.sh", str(st))
         self.assertEqual([o["id"] for o in st["options"]], ["glm", "qwen4"])
 
+    def test_unload_needs_its_command_and_runs_exactly_it(self):
+        run = FakeRun("modus=off\n")
+        # without off_cmd there is no unload: "off" is refused and nothing runs
+        self.assertEqual(modes.switch("192.0.2.76", "off", self.cfg, ROOT, run=run, background=False), (False, "mode.unknown"))
+        self.assertEqual(run.calls, [])
+        cfg, errs = modes.validate({"192.0.2.76": {**RAW["192.0.2.76"], "off_cmd": "/opt/llm-mode.sh off"}})
+        self.assertEqual(errs, [])
+        self.assertEqual(modes.switch("192.0.2.76", "off", cfg, ROOT, run=run, background=False), (True, "mode.started"))
+        self.assertEqual(run.calls[0], ["/opt/llm-mode.sh", "off"])
+        st = modes.status(cfg, ROOT, now=modes._STATE["192.0.2.76"]["at"])["192.0.2.76"]
+        self.assertEqual((st["current"], st["can_off"], st["last"]["mode"]), ("off", True, "off"))
+
+    def test_one_mode_is_enough_with_an_unload_command(self):
+        one = {"status": "/opt/m.ps1 status", "options": [{"id": "basalt", "cmd": "/opt/m.ps1 basalt"}]}
+        self.assertEqual(modes.validate({"192.0.2.6": one})[1], [("mode.cfg_options", {"host": "192.0.2.6"})])
+        clean, errs = modes.validate({"192.0.2.6": {**one, "off_cmd": "/opt/m.ps1 off"}})
+        self.assertEqual(errs, [])
+        self.assertEqual(clean["192.0.2.6"]["off_cmd"], ["/opt/m.ps1", "off"])
+
+    def test_unload_round_trip_and_bad_unload_line(self):
+        cfg, _ = modes.validate({"192.0.2.76": {**RAW["192.0.2.76"], "off_cmd": ["/opt/llm-mode.sh", "off"]}})
+        form = modes.to_form(cfg)
+        self.assertEqual(form["192.0.2.76"]["off_cmd"], "/opt/llm-mode.sh off")
+        self.assertEqual(modes.validate(form), (cfg, []))
+        _, errs = modes.validate({"192.0.2.76": {**RAW["192.0.2.76"], "off_cmd": "x 'open"}})
+        self.assertEqual(errs, [("mode.cfg_cmd", {"host": "192.0.2.76", "id": "off"})])
+
+    def test_status_answer_from_before_a_switch_is_dropped(self):
+        # live bug: a background status started before an unload answered "basalt" after it and overwrote "off"
+        modes.refresh("192.0.2.76", self.cfg["192.0.2.76"], ROOT, run=FakeRun("modus=qwen4\n"))
+        def slow_old_answer(argv, **kw):
+            st = modes._STATE["192.0.2.76"]                # a switch starts while this status command runs
+            st["gen"] = st.get("gen", 0) + 1
+            return SimpleNamespace(returncode=0, stdout="modus=glm\n", stderr="")
+        modes.refresh("192.0.2.76", self.cfg["192.0.2.76"], ROOT, run=slow_old_answer)
+        self.assertEqual(modes._STATE["192.0.2.76"]["current"], "qwen4")      # the stale "glm" was not stored
+        self.assertNotIn("192.0.2.76", modes._REFRESHING)
+
+    def test_public_status_without_unload(self):
+        self.assertFalse(modes.status(self.cfg, ROOT, now=0)["192.0.2.76"]["can_off"])
+
     def test_ssh_variant_builds_argv_with_key(self):
         cfg, _ = modes.validate({"192.0.2.60": {**RAW["192.0.2.76"], "user": "u", "key": "keys/k"}})
         argv = modes._argv("192.0.2.60", cfg["192.0.2.60"], ["/opt/llm-mode.sh", "glm"], ROOT)

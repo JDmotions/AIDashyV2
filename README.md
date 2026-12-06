@@ -247,6 +247,7 @@ Set it up on the config page under **GPU modes**, per machine:
 | Status pattern | optional regular expression with one group, default `modus=(\S+)` |
 | SSH | optional user and key (path relative to the dashboard folder): the commands then run on that machine; empty = on the dashboard machine as the dashboard user |
 | Modes | at least two: ID (`a-z 0-9 - _`), label, switch command |
+| Unload command | optional: stops everything and frees the GPUs (e.g. to use the PC for something else); adds an "Unload" button, and one mode is then enough |
 
 The switch command should stop the other side, start its own and return only when it is ready (at most 25 min);
 its exit code decides success. Commands are written as one line, split like a shell line and run **without a

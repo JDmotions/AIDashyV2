@@ -192,6 +192,7 @@ function modeBlock(host="",m={}){
     <tr><td>${t("cfg.modes_label")}</td><td><input data-k="label" value="${esc(m.label||"")}" ${dis}></td></tr>
     <tr><td>${t("cfg.modes_status")}</td><td><input class="mono" data-k="status" value="${esc(m.status||"")}" placeholder="/home/user/llm-mode.sh status" ${dis}></td></tr>
     <tr><td>${t("cfg.modes_re")}</td><td><input class="mono" data-k="status_re" value="${esc(m.status_re||"")}" placeholder="modus=(\\S+)" ${dis}></td></tr>
+    <tr><td>${t("cfg.modes_off")}</td><td><input class="mono" data-k="off_cmd" value="${esc(m.off_cmd||"")}" placeholder="/home/user/llm-mode.sh off" ${dis}></td></tr>
     <tr><td>${t("cfg.modes_ssh")}</td><td><div style="display:flex;gap:6px"><input class="mono" data-k="user" value="${esc(m.user||"")}" placeholder="${t("cfg.modes_ssh_user")}" ${dis}><input class="mono" data-k="key" value="${esc(m.key||"")}" placeholder="keys/id_ed25519" ${dis}></div></td></tr>
   </tbody></table>
   <table style="margin-top:6px"><thead><tr><th style="width:16%">${t("cfg.modes_id")}</th><th style="width:26%">${t("cfg.modes_olabel")}</th><th>${t("cfg.modes_cmd")}</th><th></th></tr></thead><tbody class="opts"></tbody></table>
@@ -207,7 +208,7 @@ function modeBlock(host="",m={}){
 function gatherModes(){const out={};
   for(const b of $("#modesList").children){const v=k=>b.querySelector(`[data-k=${k}]`).value.trim(); const host=v("host"); if(!host) continue;
     const options=[...b.querySelectorAll(".opts tr")].map(tr=>({id:tr.querySelector("[data-o=id]").value.trim(),label:tr.querySelector("[data-o=label]").value.trim(),cmd:tr.querySelector("[data-o=cmd]").value.trim()})).filter(o=>o.id||o.cmd);
-    out[host]={label:v("label"),status:v("status"),status_re:v("status_re"),user:v("user"),key:v("key"),options};}
+    out[host]={label:v("label"),status:v("status"),status_re:v("status_re"),user:v("user"),key:v("key"),off_cmd:v("off_cmd"),options};}
   return out;}
 $("#addMode").onclick=()=>modeBlock();
 function fill(c){CFG=c;

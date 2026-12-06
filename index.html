@@ -418,16 +418,17 @@ async function minerToggle(host,action,btn){
 function modesBar(ms){
   if(DEMO||!ms) return "";
   return Object.entries(ms).map(([host,m])=>{
-    const lab=id=>(m.options.find(o=>o.id===id)||{}).label||id;
-    const info=m.busy?t("mode.switching",{mode:lab(m.busy)}):m.current==="off"?t("mode.off"):m.current?t("mode.current",{mode:lab(m.current)}):t(m.error||"mode.no_status");
+    const lab=id=>id==="off"?t("mode.unload"):(m.options.find(o=>o.id===id)||{}).label||id;
+    const info=m.busy==="off"?t("mode.unloading"):m.busy?t("mode.switching",{mode:lab(m.busy)}):m.current==="off"?t("mode.off"):m.current?t("mode.current",{mode:lab(m.current)}):t(m.error||"mode.no_status");
     const fail=m.last&&!m.last.ok&&!m.busy?` · <span style="color:var(--bad)">${esc(t("mode.last_failed",{mode:lab(m.last.mode)}))}</span>`:"";
-    const btns=m.options.map(o=>`<button data-mhost="${esc(host)}" data-mode="${esc(o.id)}" class="${o.id===m.current?"cur":""}" ${m.busy||o.id===m.current?"disabled":""}>${esc(o.label)}</button>`).join("");
+    const btns=m.options.map(o=>`<button data-mhost="${esc(host)}" data-mode="${esc(o.id)}" class="${o.id===m.current?"cur":""}" ${m.busy||o.id===m.current?"disabled":""}>${esc(o.label)}</button>`).join("")
+      +(m.can_off?`<button data-mhost="${esc(host)}" data-mode="off" class="${m.current==="off"?"cur":""}" ${m.busy||m.current==="off"?"disabled":""} title="${esc(t("mode.unload_title"))}">⏏ ${esc(t("mode.unload"))}</button>`:"");
     return `<div class="miner modebar"><span>${esc(t("mode.title"))} · ${esc(scrub(m.label))}</span><div class="mi">${esc(info)}${fail}</div><div class="opts">${btns}</div></div>`;
   }).join("");
 }
 $("#modes").addEventListener("click",async e=>{const b=e.target.closest("button[data-mode]"); if(!b||b.disabled) return;
   const host=b.dataset.mhost, mode=b.dataset.mode, m=LAST.modes[host];
-  if(!confirm(t("mode.confirm",{name:m.label,mode:b.textContent}))) return;
+  if(!confirm(t(mode==="off"?"mode.confirm_off":"mode.confirm",{name:m.label,mode:b.textContent}))) return;
   LAST.modes[host]={...m,busy:mode}; render();
   try{const r=await fetch("api/mode",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({host,mode})});
     const d=await r.json(); if(d.modes) LAST.modes=d.modes; render(); if(!d.ok) alert(t("mode.failed",{err:d.error}));

@@ -249,6 +249,7 @@ Eingerichtet wird das auf der Config-Seite unter **GPU-Modi**, pro Rechner:
 | Status-Muster | optionaler regulärer Ausdruck mit einer Klammergruppe, Standard `modus=(\S+)` |
 | SSH | optional Benutzer und Schlüssel (Pfad relativ zum Dashboard-Ordner): die Befehle laufen dann auf diesem Rechner; leer = auf dem Dashboard-Rechner als Dashboard-Benutzer |
 | Modi | mindestens zwei: ID (`a-z 0-9 - _`), Bezeichnung, Umschalt-Befehl |
+| Entladen-Befehl | optional: stoppt alles und gibt die GPUs frei (z. B. um den PC anders zu nutzen); bringt den Knopf „Entladen“, dann reicht auch ein einziger Modus |
 
 Der Umschalt-Befehl soll die andere Seite stoppen, die eigene starten und erst zurückkehren, wenn sie bereit ist
 (höchstens 25 min); sein Exit-Code entscheidet über Erfolg. Befehle werden als eine Zeile geschrieben, wie eine
