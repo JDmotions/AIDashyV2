@@ -1,9 +1,10 @@
-"""Tests for modes.py (GPU mode switch per machine, e.g. pc-76: GLM crosscheck OR Qwen4).
+"""Tests for modes.py (GPU mode switch per machine, e.g. a crosscheck model OR two instances of another model).
 
 Nothing is executed: the command runner is a fake that records the argument lists and answers with canned
 output. Addresses are RFC 5737 (192.0.2.x). Rules under test: the config is the only source of commands (a
-request names a host and an option id, nothing else), unknown ids are refused, one switch at a time per host,
-the status output is parsed into an option id / "off" / unknown, and the public status carries no commands.
+request names a host and an option id, nothing else), lines from the config page are split like a shell line but
+never run through a shell, unknown ids are refused, one switch at a time per host, the status output is parsed
+into an option id / "off" / unknown, the public status carries no commands, and the form round trip is lossless.
 """
 import pathlib
 import unittest
@@ -15,6 +16,7 @@ ROOT = pathlib.Path("/tmp")
 RAW = {"192.0.2.76": {"label": "pc-76 GPU", "status": ["/opt/llm-mode.sh", "status"],
                       "options": [{"id": "glm", "label": "GLM", "cmd": ["/opt/llm-mode.sh", "glm"]},
                                   {"id": "qwen4", "label": "Qwen4", "cmd": ["/opt/llm-mode.sh", "qwen4"]}]}}
+KEYS = lambda errs: sorted({k for k, _ in errs})
 
 
 class FakeRun:
@@ -35,14 +37,41 @@ class ModesTests(unittest.TestCase):
     def tearDown(self):
         modes.reset()
 
-    def test_validate_drops_bad_entries(self):
+    def test_validate_drops_bad_entries_with_a_reason_per_host(self):
         bad = {"192.0.2.1": {"status": ["x"], "options": [{"id": "a", "cmd": ["a"]}]},             # one option only
-               "192.0.2.2": {"status": "x y", "options": RAW["192.0.2.76"]["options"]},            # status not a list
-               "192.0.2.3": {"status": ["s"], "options": [{"id": "A B", "cmd": ["a"]}, {"id": "b", "cmd": ["b"]}]}}
+               "192.0.2.2": {"status": "", "options": RAW["192.0.2.76"]["options"]},               # no status command
+               "192.0.2.3": {"status": ["s"], "options": [{"id": "A B", "cmd": ["a"]}, {"id": "b", "cmd": ["b"]}]},
+               "bad host!": RAW["192.0.2.76"],
+               "192.0.2.5": {**RAW["192.0.2.76"], "status_re": "("}}
         clean, errs = modes.validate(bad)
         self.assertEqual(clean, {})
-        self.assertEqual(errs, ["mode.cfg_invalid"])
+        self.assertEqual(KEYS(errs), ["mode.cfg_host", "mode.cfg_id", "mode.cfg_options", "mode.cfg_re", "mode.cfg_status"])
+        self.assertIn(("mode.cfg_options", {"host": "192.0.2.1"}), errs)
         self.assertEqual(modes.validate(None), ({}, []))
+        self.assertEqual(modes.validate({}), ({}, []))
+
+    def test_lines_are_split_like_a_shell_but_never_run_by_one(self):
+        clean, errs = modes.validate({"192.0.2.7": {"status": "/opt/m.sh status",
+            "options": [{"id": "a", "cmd": "/opt/m.sh 'two words'; rm -rf /"}, {"id": "b", "cmd": "/opt/m.sh b"}]}})
+        self.assertEqual(errs, [])
+        # ';' and 'rm' are plain arguments of /opt/m.sh - there is no shell that would read them
+        self.assertEqual(clean["192.0.2.7"]["options"][0]["cmd"], ["/opt/m.sh", "two words;", "rm", "-rf", "/"])
+        run = FakeRun()
+        modes.switch("192.0.2.7", "a", clean, ROOT, run=run, background=False)
+        self.assertEqual(run.calls[0][0], "/opt/m.sh")
+
+    def test_unbalanced_quotes_and_reserved_ids_are_refused(self):
+        _, errs = modes.validate({"192.0.2.8": {"status": "s", "options": [{"id": "a", "cmd": "x 'open"}, {"id": "b", "cmd": "y"}]}})
+        self.assertIn(("mode.cfg_cmd", {"host": "192.0.2.8", "id": "a"}), errs)
+        _, errs = modes.validate({"192.0.2.9": {"status": "s", "options": [{"id": "off", "cmd": "x"}, {"id": "b", "cmd": "y"}]}})
+        self.assertEqual(KEYS(errs), ["mode.cfg_id"])
+
+    def test_form_round_trip_is_lossless(self):
+        form = modes.to_form(self.cfg)
+        self.assertEqual(form["192.0.2.76"]["status"], "/opt/llm-mode.sh status")
+        self.assertEqual(form["192.0.2.76"]["status_re"], "")            # default pattern shown as empty
+        again, errs = modes.validate(form)
+        self.assertEqual((again, errs), (self.cfg, []))
 
     def test_unknown_host_or_option_is_refused_and_runs_nothing(self):
         run = FakeRun()

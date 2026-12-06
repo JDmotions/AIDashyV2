@@ -232,6 +232,27 @@ the chain source off.
 - The address never appears in `/api/all` (masked form only, hidden with "Hide IPs"), and the tile is hidden in
   demo mode.
 
+## GPU modes (optional)
+
+Some machines run one of several model sets on the same GPUs - for example a crosscheck model **or** two
+instances of another model behind a load balancer. Both need every card, so only one runs at a time. With GPU modes
+the dashboard shows a "GPU mode" bar above the cards with the active mode and one button per mode.
+
+Set it up on the config page under **GPU modes**, per machine:
+
+| Field | Meaning |
+|---|---|
+| Machine | host or IP, as in the machine list |
+| Status command | prints a line like `modus=<ID>` (or `modus=off`); run every few seconds, must be quick |
+| Status pattern | optional regular expression with one group, default `modus=(\S+)` |
+| SSH | optional user and key (path relative to the dashboard folder): the commands then run on that machine; empty = on the dashboard machine as the dashboard user |
+| Modes | at least two: ID (`a-z 0-9 - _`), label, switch command |
+
+The switch command should stop the other side, start its own and return only when it is ready (at most 25 min);
+its exit code decides success. Commands are written as one line, split like a shell line and run **without a
+shell**. They can only be changed from the LAN: through the tunnel the section is read-only and shows no
+commands, and an import through the tunnel skips it. Every switch is written to `mode-actions.log`.
+
 ## Miner control (optional)
 
 The dashboard can show one GPU miner per machine (hashrate, shares, temperature) and start/stop it

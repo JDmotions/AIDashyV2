@@ -1,37 +1,42 @@
-"""Mode switch per machine: which model set occupies a machine's GPUs (e.g. pc-76: GLM crosscheck OR two Qwen4
-instances behind a load balancer). Both sides need every card, so a machine runs exactly one mode at a time.
+"""Mode switch per machine: which model set occupies a machine's GPUs (e.g. a crosscheck model OR two instances of
+another model behind a load balancer). Both sides need every card, so a machine runs exactly one mode at a time.
 
-Config (key "modes", read from the config FILE only - the config page and the import never write it, the same
-rule as the miner commands, because these are commands that run on a machine):
+Config (key "modes"). Editable on the config page from the LAN only; through the tunnel the block is read-only and
+its commands are not shown, and the import takes it only from the LAN - the same rule as the miner commands,
+because these are commands that run on a machine:
 
     "modes": {
       "192.168.0.76": {
         "label": "pc-76 GPU",
-        "status": ["/home/jd/ai/llm-mode.sh", "status"],
+        "status": ["/home/user/llm-mode.sh", "status"],     # prints a line like "modus=<id>" (or modus=off)
         "status_re": "modus=(\\S+)",                       # optional, this is the default
         "options": [
-          {"id": "glm",   "label": "GLM (Crosscheck)", "cmd": ["/home/jd/ai/llm-mode.sh", "glm"]},
-          {"id": "qwen4", "label": "Qwen4 2x + LB",    "cmd": ["/home/jd/ai/llm-mode.sh", "qwen4"]}
+          {"id": "glm",   "label": "GLM (Crosscheck)", "cmd": ["/home/user/llm-mode.sh", "glm"]},
+          {"id": "qwen4", "label": "Qwen4 2x + LB",    "cmd": ["/home/user/llm-mode.sh", "qwen4"]}
         ]
         # optional "user" + "key": the commands run over ssh on that host (as the miner ssh commands do);
         # without them they run on this machine as argument lists (no shell).
       }
     }
 
-A request names only a host and an option id. Both are looked up in the config; nothing from the request reaches
-a command line. A switch takes minutes (an engine stops, another loads), so it runs in a background thread and
-the status route reports it as busy until the command returns. The status command is cached for STATUS_TTL
+Commands may be given as argument lists or as one line (the config page sends lines); a line is split like a POSIX
+shell line (shlex) and stored as a list, so it never runs through a shell. A request names only a host and an
+option id, both looked up here. A switch takes minutes (an engine stops, another loads), so it runs in a background
+thread and the status reports it as busy until the command returns. The status command is cached for STATUS_TTL
 seconds and refreshed in the background, so /api/all never waits for it.
 """
 import re
+import shlex
 import subprocess
 import threading
 import time
 
 STATUS_TTL = 8            # s: a cached status older than this is refreshed in the background
 STATUS_TIMEOUT = 20       # s: one status command
-SWITCH_TIMEOUT = 1500     # s: one switch command (stop one side, load the other: llm-mode.sh waits up to 15 min)
+SWITCH_TIMEOUT = 1500     # s: one switch command (stop one side, load the other)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:\[\]]{0,252}$")
+USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 DEFAULT_STATUS_RE = r"modus=(\S+)"
 
 _STATE = {}               # host -> {"current", "busy", "last", "at", "error"}
@@ -39,37 +44,80 @@ _LOCK = threading.Lock()
 _REFRESHING = set()
 
 
-def _str_list(v):
-    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+def _argv_of(v):
+    """A command as an argument list: a list of non-empty strings, or one line split like a shell line.
+    Returns None for anything else (including unbalanced quotes)."""
+    if isinstance(v, str):
+        try:
+            v = shlex.split(v)
+        except ValueError:
+            return None
+    if isinstance(v, list) and v and all(isinstance(x, str) and x for x in v):
+        return list(v)
+    return None
 
 
 def validate(cfg):
-    """Clean the "modes" block. Returns (clean, errors) with message keys; an invalid host entry is dropped."""
-    if cfg in (None, {}):
+    """Clean the "modes" block. Returns (clean, errors); errors are (message_key, params) pairs, one entry with
+    an error is dropped as a whole (a half-valid switch is worse than none)."""
+    if cfg in (None, {}, ""):
         return {}, []
     if not isinstance(cfg, dict):
-        return {}, ["mode.cfg_invalid"]
+        return {}, [("mode.cfg_invalid", {})]
     clean, errs = {}, []
     for host, m in cfg.items():
-        if not isinstance(host, str) or not isinstance(m, dict):
-            errs.append("mode.cfg_invalid"); continue
-        opts = []
-        for o in m.get("options") or []:
-            if isinstance(o, dict) and isinstance(o.get("id"), str) and ID_RE.match(o["id"]) and _str_list(o.get("cmd")):
-                opts.append({"id": o["id"], "label": str(o.get("label") or o["id"])[:60], "cmd": list(o["cmd"])})
-            else:
-                errs.append("mode.cfg_invalid")
-        if len(opts) < 2 or len({o["id"] for o in opts}) != len(opts) or not _str_list(m.get("status")):
-            errs.append("mode.cfg_invalid"); continue
+        h = str(host).strip()
+        if not HOST_RE.match(h) or not isinstance(m, dict):
+            errs.append(("mode.cfg_host", {"host": h[:60]})); continue
+        bad = []
+        status = _argv_of(m.get("status"))
+        if status is None:
+            bad.append(("mode.cfg_status", {"host": h}))
         try:
-            sre = re.compile(m.get("status_re") or DEFAULT_STATUS_RE)
+            sre = re.compile(str(m.get("status_re") or DEFAULT_STATUS_RE))
+            if sre.groups < 1:
+                raise re.error("no group")
         except re.error:
-            errs.append("mode.cfg_invalid"); continue
-        e = {"label": str(m.get("label") or host)[:60], "status": list(m["status"]), "status_re": sre.pattern, "options": opts}
-        if m.get("user"):
-            e["user"], e["key"] = str(m["user"]), str(m.get("key") or "")
-        clean[host] = e
-    return clean, sorted(set(errs))
+            bad.append(("mode.cfg_re", {"host": h})); sre = None
+        opts, seen = [], set()
+        for o in m.get("options") or []:
+            if not isinstance(o, dict):
+                bad.append(("mode.cfg_invalid", {})); continue
+            oid = str(o.get("id") or "").strip()
+            if not ID_RE.match(oid) or oid in seen or oid in ("off", "aus", "none"):
+                bad.append(("mode.cfg_id", {"host": h, "id": oid[:40]})); continue
+            cmd = _argv_of(o.get("cmd"))
+            if cmd is None:
+                bad.append(("mode.cfg_cmd", {"host": h, "id": oid})); continue
+            seen.add(oid)
+            opts.append({"id": oid, "label": str(o.get("label") or oid).strip()[:60], "cmd": cmd})
+        if len(opts) < 2 and not any(k in ("mode.cfg_id", "mode.cfg_cmd") for k, _ in bad):
+            bad.append(("mode.cfg_options", {"host": h}))
+        user = str(m.get("user") or "").strip()
+        if user and not USER_RE.match(user):
+            bad.append(("mode.cfg_host", {"host": h}))
+        if bad:
+            errs += bad; continue
+        e = {"label": str(m.get("label") or h).strip()[:60], "status": status, "status_re": sre.pattern, "options": opts}
+        if user:
+            e["user"], e["key"] = user, str(m.get("key") or "").strip()
+        clean[h] = e
+    uniq = []
+    for x in errs:
+        if x not in uniq:
+            uniq.append(x)
+    return clean, uniq
+
+
+def to_form(clean):
+    """The cleaned block as the config page edits it: commands as one shell line each."""
+    out = {}
+    for h, m in (clean or {}).items():
+        out[h] = {"label": m["label"], "status": shlex.join(m["status"]),
+                  "status_re": "" if m["status_re"] == DEFAULT_STATUS_RE else m["status_re"],
+                  "user": m.get("user", ""), "key": m.get("key", ""),
+                  "options": [{"id": o["id"], "label": o["label"], "cmd": shlex.join(o["cmd"])} for o in m["options"]]}
+    return out
 
 
 def _argv(host, m, cmd, root):
@@ -78,8 +126,8 @@ def _argv(host, m, cmd, root):
         return list(cmd)
     key = m.get("key", "")
     key = str(root / key) if key and not key.startswith("/") else key
-    return ["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
-            "-o", "StrictHostKeyChecking=accept-new", f'{m["user"]}@{host}', " ".join(cmd)]
+    return ["ssh", *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=accept-new", f'{m["user"]}@{host}', shlex.join(cmd)]
 
 
 def parse_current(out, m):

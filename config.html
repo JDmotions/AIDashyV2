@@ -36,6 +36,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
 #msg{margin-left:auto;font-size:13px}
 #msg.ok{color:var(--ok)} #msg.bad{color:var(--bad)}
 .row-actions{display:flex;gap:8px;margin-top:10px}
+.modeblk{border:1px solid var(--line2);border-radius:10px;padding:10px;margin:0 0 10px}
 </style>
 </head>
 <body>
@@ -91,6 +92,13 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
     </div>
   </section>
 
+  <section class="card" id="modesCard">
+    <h2 data-i18n="cfg.modes"></h2>
+    <p class="hint" data-i18n-html="cfg.modes_hint"></p>
+    <p class="hint" id="modesLocked" style="color:var(--warn)" hidden data-i18n="cfg.modes_locked"></p>
+    <div id="modesList"></div><datalist id="modeHosts"></datalist>
+    <div class="row-actions"><button id="addMode" data-i18n="cfg.modes_add"></button></div>
+  </section>
   <section class="card" id="gateCard" hidden>
     <h2 data-i18n="cfg.gate"></h2>
     <p class="hint" data-i18n-html="cfg.gate_hint"></p>
@@ -174,6 +182,34 @@ function oRow(e,state){const tr=document.createElement("tr");tr.dataset.id=e.id;
   const on=!!state?.enabled, ports=state?.ports??e.ports;
   tr.innerHTML=`<td><input type="checkbox" data-k="on" ${on?"checked":""} style="width:auto"></td><td>${esc(e.name)}</td><td><input class="mono" data-k="ports" value="${esc(ports)}" placeholder="${e.id==="openai"?"–":esc(e.ports)}"></td><td class="hint" style="margin:0" data-i18n="eng.${esc(e.id)}">${t("eng."+e.id)}</td>`;
   $("#others").append(tr);}
+// GPU modes (modes.py): per machine a status command and two or more modes with their switch command. A command
+// is one line, split like a shell line on the server and run without a shell. Through the tunnel the block is
+// read-only and the server sends no commands (modes_locked), so nothing here can change them from outside.
+function modeBlock(host="",m={}){
+  const box=document.createElement("div"); box.className="modeblk"; const dis=CFG?.modes_locked?"disabled":"";
+  box.innerHTML=`<table><tbody>
+    <tr><td style="width:24%">${t("cfg.modes_host")}</td><td><input class="mono" data-k="host" value="${esc(host)}" placeholder="192.168.0.x" list="modeHosts" ${dis}></td></tr>
+    <tr><td>${t("cfg.modes_label")}</td><td><input data-k="label" value="${esc(m.label||"")}" ${dis}></td></tr>
+    <tr><td>${t("cfg.modes_status")}</td><td><input class="mono" data-k="status" value="${esc(m.status||"")}" placeholder="/home/user/llm-mode.sh status" ${dis}></td></tr>
+    <tr><td>${t("cfg.modes_re")}</td><td><input class="mono" data-k="status_re" value="${esc(m.status_re||"")}" placeholder="modus=(\\S+)" ${dis}></td></tr>
+    <tr><td>${t("cfg.modes_ssh")}</td><td><div style="display:flex;gap:6px"><input class="mono" data-k="user" value="${esc(m.user||"")}" placeholder="${t("cfg.modes_ssh_user")}" ${dis}><input class="mono" data-k="key" value="${esc(m.key||"")}" placeholder="keys/id_ed25519" ${dis}></div></td></tr>
+  </tbody></table>
+  <table style="margin-top:6px"><thead><tr><th style="width:16%">${t("cfg.modes_id")}</th><th style="width:26%">${t("cfg.modes_olabel")}</th><th>${t("cfg.modes_cmd")}</th><th></th></tr></thead><tbody class="opts"></tbody></table>
+  <div class="row-actions"><button data-a="addopt" ${dis}>${t("cfg.modes_add_opt")}</button><button data-a="del" ${dis}>${t("cfg.modes_del")}</button></div>`;
+  const optRow=(o={})=>{const tr=document.createElement("tr");
+    tr.innerHTML=`<td><input class="mono" data-o="id" value="${esc(o.id||"")}" placeholder="glm" ${dis}></td><td><input data-o="label" value="${esc(o.label||"")}" ${dis}></td><td><input class="mono" data-o="cmd" value="${esc(o.cmd||"")}" placeholder="/home/user/llm-mode.sh glm" ${dis}></td><td style="width:1%"><button class="x" ${dis}>✕</button></td>`;
+    tr.querySelector("button").onclick=()=>tr.remove(); box.querySelector(".opts").append(tr);};
+  (m.options&&m.options.length?m.options:[{},{}]).forEach(optRow);
+  box.querySelector("[data-a=addopt]").onclick=()=>optRow();
+  box.querySelector("[data-a=del]").onclick=()=>box.remove();
+  $("#modesList").append(box);
+}
+function gatherModes(){const out={};
+  for(const b of $("#modesList").children){const v=k=>b.querySelector(`[data-k=${k}]`).value.trim(); const host=v("host"); if(!host) continue;
+    const options=[...b.querySelectorAll(".opts tr")].map(tr=>({id:tr.querySelector("[data-o=id]").value.trim(),label:tr.querySelector("[data-o=label]").value.trim(),cmd:tr.querySelector("[data-o=cmd]").value.trim()})).filter(o=>o.id||o.cmd);
+    out[host]={label:v("label"),status:v("status"),status_re:v("status_re"),user:v("user"),key:v("key"),options};}
+  return out;}
+$("#addMode").onclick=()=>modeBlock();
 function fill(c){CFG=c;
   ["machines","services","keys","keyfiles","others"].forEach(id=>$("#"+id).innerHTML="");
   (c.engine_catalog||[]).forEach(e=>oRow(e,(c.engines||{})[e.id]));
@@ -185,6 +221,9 @@ function fill(c){CFG=c;
   // bench block: the switch is editable here, so fill must set it from the server answer rather than leave
   // the checkbox on its markup default after a language change or a save
   $("#benchOn").checked=Boolean((c.bench||{}).enabled);
+  $("#modesList").innerHTML=""; Object.entries(c.modes||{}).forEach(([h,m])=>modeBlock(h,m));
+  $("#modesLocked").hidden=!c.modes_locked; $("#addMode").disabled=!!c.modes_locked;
+  $("#modeHosts").innerHTML=(c.machines||[]).map(m=>`<option value="${esc(m.host)}">${esc(m.name||"")}</option>`).join("");
   const g=c.gate||{};
   // the gate section only exists for a setup with at least one detected miner
   $("#gateCard").hidden=!(c.miners_detected>0);
@@ -210,6 +249,7 @@ function gather(){
     key_files:[...$("#keyfiles").children].map(tr=>tr.querySelector("input").value.trim()).filter(Boolean),
     scan_ports:$("#scan_ports").value, rediscover_s:+$("#rediscover_s").value, poll_s:+$("#poll_s").value,
     timeout_s:+$("#timeout_s").value, port:+$("#port").value, host:$("#host").value.trim(), rev:CFG?.rev,
+    ...(CFG?.modes_locked?{}:{modes:gatherModes()}),
     bench:{enabled:$("#benchOn").checked},
     gate:{enabled:$("#gateOn").checked,resume_after_s:+$("#gateResume").value},
     wallet:{enabled:$("#walletOn").checked,address:$("#walletAddr").value.trim(),

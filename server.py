@@ -2125,6 +2125,11 @@ def public_config():
     c["keys"] = [{"index": i, "mask": mask(k)} for i, k in enumerate(CFG.get("keys") or [])]
     c.pop("auth", None)
     c.pop("miners", None)
+    # GPU modes: one command line per field for the config page; the request handler blanks the commands
+    # through the tunnel (_pubcfg), where they are neither shown nor editable.
+    c.pop("modes", None)
+    if modes is not None:
+        c["modes"] = modes.to_form(modes_cfg())
     with MINER_LOCK:
         conf = CFG.get("miners") or {}
         c["miners_detected"] = sum(1 for h, m in MINER.items() if m.get("detected") and h in conf)
@@ -2207,6 +2212,14 @@ def import_config(data, allow_privileged):
                 return False, merr, []
         else:
             notes.append(M("srv.miners_tunnel"))
+    mnew = None
+    if "modes" in data and modes is not None:      # GPU-mode commands: like the miner commands, LAN only
+        if allow_privileged:
+            mnew, merr = modes.validate(data["modes"])
+            if merr:
+                return False, [M(k, **p) for k, p in merr], []
+        else:
+            notes.append(M("mode.tunnel"))
     if "auth" in data:
         notes.append(M("srv.auth_never"))
     new["machines"] = [m for m in new.get("machines") or [] if isinstance(m, dict)]
@@ -2214,13 +2227,13 @@ def import_config(data, allow_privileged):
         if isinstance(new.get("services"), dict) else {}
     new["key_files"] = [f for f in new.get("key_files") or [] if isinstance(f, str)]
     try:
-        ok, msgs = apply_config(new, miners=miners)
+        ok, msgs = apply_config(new, miners=miners, modes_new=mnew)
     except (TypeError, ValueError) as ex:
         return False, [M("srv.invalid_value", e=ex)], []
     return ok, msgs, notes + (msgs if ok else [])
 
 
-def apply_config(new, miners=None):
+def apply_config(new, miners=None, modes_new=None):
     """Validate, assemble keys ({"keep": i} = old key i, {"value": "..."} = new), write, reload."""
     err = []
     machines = []
@@ -2347,6 +2360,7 @@ def apply_config(new, miners=None):
            "history": hist, "bench": bench, **({"wallet": wal} if wal else {}),
            **({"gate": gt} if gt else {}),
            "miners": miners if miners is not None else (CFG.get("miners") or {}),
+           **({"modes": modes_new} if modes_new is not None else {}),
            **({"auth": CFG["auth"]} if CFG.get("auth") else {})}
     # CFG_PATH, not ROOT/config.json: a test run with --config must never overwrite the production
     # config (same file in production, so no change there; set_password already writes CFG_PATH).
@@ -2870,7 +2884,7 @@ class H(BaseHTTPRequestHandler):
                     log_error(f"health/alerts: {type(ex).__name__}: {ex}")
             self._json(200, d, compress=True)
         elif p == "/api/config":
-            self._json(200, public_config())
+            self._json(200, self._pubcfg())
         elif p == "/api/config/export":
             secrets = "secrets=1" in q
             if secrets and self._via_tunnel():
@@ -2890,6 +2904,17 @@ class H(BaseHTTPRequestHandler):
             self._send(200, (ROOT / "config.html").read_bytes(), "text/html; charset=utf-8")
         else:
             self._send(404, b"not found", "text/plain")
+
+    def _pubcfg(self):
+        """public_config() for this request: through the tunnel the GPU-mode commands are neither shown nor editable."""
+        c = public_config()
+        if self._via_tunnel():
+            c["modes_locked"] = True
+            for m in (c.get("modes") or {}).values():
+                m["status"] = ""
+                for o in m.get("options") or []:
+                    o["cmd"] = ""
+        return c
 
     def do_POST(self):
         if not self._host_allowed(self.headers.get("Host", "")):
@@ -2967,16 +2992,27 @@ class H(BaseHTTPRequestHandler):
                                     "message_key": "bench.cleared"})
         if p == "/api/config":
             if body.get("rev") and body["rev"] != config_rev():
-                return self._json(409, {"ok": False, "errors": [M("srv.stale")], "config": public_config()})
-            ok, msgs = apply_config(body)
+                return self._json(409, {"ok": False, "errors": [M("srv.stale")], "config": self._pubcfg()})
+            # GPU modes run commands: changed from the LAN only. Through the tunnel the block is dropped from the
+            # request, so the stored commands stay exactly as they are.
+            mnew = None
+            if modes is not None and "modes" in body:
+                if self._via_tunnel():
+                    body.pop("modes", None)
+                else:
+                    mnew, merrs = modes.validate(body.get("modes"))
+                    if merrs:
+                        return self._json(400, {"ok": False, "errors": [M(k, **p) for k, p in merrs],
+                                                "config": self._pubcfg()})
+            ok, msgs = apply_config(body, modes_new=mnew)
             self._log_cfg("save", ok)
             return self._json(200 if ok else 400, {"ok": ok, ("notes" if ok else "errors"): msgs,
-                                                   "config": public_config()})
+                                                   "config": self._pubcfg()})
         if p == "/api/config/import":
             ok, msgs, notes = import_config(body, allow_privileged=not self._via_tunnel())
             self._log_cfg("import", ok)
             return self._json(200 if ok else 400, {"ok": ok, ("notes" if ok else "errors"): (notes if ok else msgs),
-                                                   "config": public_config()})
+                                                   "config": self._pubcfg()})
         if p == "/api/mode":
             # GPU mode switch (modes.py). Same guards as every POST route above (host allow list, login, Origin);
             # host and mode are only looked up in the config file, never passed to a command.

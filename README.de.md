@@ -233,6 +233,29 @@ Explorer-API schaltet die Chain-Quelle ab.
 - Die Adresse steht nie in `/api/all` (nur maskiert, bei „IPs verbergen“ gar nicht), und im Demo-Modus ist das
   Feld ausgeblendet.
 
+## GPU-Modi (optional)
+
+Manche Rechner belegen dieselben GPUs wahlweise mit verschiedenen Modellen – zum Beispiel ein Crosscheck-Modell
+**oder** zwei Instanzen eines anderen Modells hinter einem Load Balancer. Beides braucht alle Karten, also läuft
+immer nur eines. Mit GPU-Modi zeigt das Dashboard über den Karten die Leiste „GPU-Belegung“ mit dem aktiven Modus
+und einem Knopf pro Modus.
+
+Eingerichtet wird das auf der Config-Seite unter **GPU-Modi**, pro Rechner:
+
+| Feld | Bedeutung |
+|---|---|
+| Rechner | Host oder IP, wie in der Rechnerliste |
+| Status-Befehl | gibt eine Zeile wie `modus=<ID>` (oder `modus=off`) aus; läuft alle paar Sekunden, muss schnell sein |
+| Status-Muster | optionaler regulärer Ausdruck mit einer Klammergruppe, Standard `modus=(\S+)` |
+| SSH | optional Benutzer und Schlüssel (Pfad relativ zum Dashboard-Ordner): die Befehle laufen dann auf diesem Rechner; leer = auf dem Dashboard-Rechner als Dashboard-Benutzer |
+| Modi | mindestens zwei: ID (`a-z 0-9 - _`), Bezeichnung, Umschalt-Befehl |
+
+Der Umschalt-Befehl soll die andere Seite stoppen, die eigene starten und erst zurückkehren, wenn sie bereit ist
+(höchstens 25 min); sein Exit-Code entscheidet über Erfolg. Befehle werden als eine Zeile geschrieben, wie eine
+Shell-Zeile zerlegt und **ohne Shell** ausgeführt. Ändern lassen sie sich nur aus dem LAN: Über den Tunnel ist der
+Abschnitt nur lesbar und zeigt keine Befehle, ein Import über den Tunnel lässt ihn aus. Jede Umschaltung steht in
+`mode-actions.log`.
+
 ## Miner-Steuerung (optional)
 
 Das Dashboard kann pro Rechner einen GPU-Miner anzeigen (Hashrate, Shares, Temperatur) und per
