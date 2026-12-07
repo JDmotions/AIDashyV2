@@ -186,5 +186,38 @@ class FillHardwareHostTests(unittest.TestCase):
         self.assertEqual(d["ram_total"], 95e9)
 
 
+
+class LocalNamesRefreshTests(unittest.TestCase):
+    """An address that appears after the start (Tailscale after a reboot) is accepted without a restart,
+    the resolver is asked at most every LOCAL_REFRESH_S seconds, and names are only added."""
+
+    def setUp(self):
+        self.saved = (server.local_host_names, server.LOCAL_NAMES, server._LOCAL_AT)
+        self.calls = 0
+
+    def tearDown(self):
+        server.local_host_names, server.LOCAL_NAMES, server._LOCAL_AT = self.saved
+
+    def fake(self, names):
+        def f():
+            self.calls += 1
+            return set(names)
+        return f
+
+    def test_late_interface_is_accepted_after_a_refresh(self):
+        server.LOCAL_NAMES = {"localhost", "127.0.0.1", "192.0.2.76"}
+        server.local_host_names = self.fake({"localhost", "127.0.0.1", "192.0.2.76", "100.64.0.7"})
+        server._LOCAL_AT = 0                                   # last refresh long ago
+        self.assertTrue(server.host_allowed("100.64.0.7:8096"))
+        self.assertIn("192.0.2.76", server.LOCAL_NAMES)        # nothing dropped
+
+    def test_refresh_is_rate_limited_and_foreign_hosts_stay_refused(self):
+        server.LOCAL_NAMES = {"localhost", "127.0.0.1"}
+        server.local_host_names = self.fake({"localhost", "127.0.0.1"})
+        server._LOCAL_AT = 0
+        self.assertFalse(server.host_allowed("evil.example:8096"))
+        self.assertFalse(server.host_allowed("evil2.example:8096"))
+        self.assertEqual(self.calls, 1)                        # second miss within the window: no new lookup
+
 if __name__ == "__main__":
     unittest.main()

@@ -113,6 +113,24 @@ def local_host_names():
 
 
 LOCAL_NAMES = local_host_names()
+LOCAL_REFRESH_S = 30
+_LOCAL_AT = time.time()
+
+
+def refresh_local_names():
+    """Recompute this machine's names when a Host is not known, at most every LOCAL_REFRESH_S seconds.
+    An interface that comes up after the start (seen live: Tailscale after a reboot, its 100.x address was then
+    refused as 'host not allowed' until a restart) is accepted without one. Names are only added, never dropped,
+    and only the resolver's own answer for this machine is used - a request cannot add a name. True when new."""
+    global LOCAL_NAMES, _LOCAL_AT
+    if time.time() - _LOCAL_AT < LOCAL_REFRESH_S:
+        return False
+    _LOCAL_AT = time.time()
+    new = local_host_names() - LOCAL_NAMES
+    if new:
+        LOCAL_NAMES = LOCAL_NAMES | new
+        log_error(f"local names: added {sorted(new)} (interface came up after the start)")
+    return bool(new)
 ALLOWED_EXACT = set()
 ALLOWED_CIDRS = []
 
@@ -176,6 +194,8 @@ def host_allowed(value):
     if not h:
         return False
     if h in LOCAL_NAMES or h in ALLOWED_EXACT:
+        return True
+    if refresh_local_names() and h in LOCAL_NAMES:
         return True
     try:
         ip = ipaddress.ip_address(h)
