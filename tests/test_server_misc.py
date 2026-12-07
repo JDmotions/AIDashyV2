@@ -219,5 +219,21 @@ class LocalNamesRefreshTests(unittest.TestCase):
         self.assertFalse(server.host_allowed("evil2.example:8096"))
         self.assertEqual(self.calls, 1)                        # second miss within the window: no new lookup
 
+
+class DecodePeakFloorTests(unittest.TestCase):
+    """A per-request decode rate from a handful of tokens is noise, not a peak (live: 5000.00 tok/s on GLM)."""
+
+    def test_tiny_replies_do_not_count(self):
+        self.assertFalse(server.decode_rate_counts({"decode_tok_s": 5000.0, "output_tokens": 1, "decode_ms": 0.2}))
+        self.assertFalse(server.decode_rate_counts({"decode_tok_s": 900.0, "output_tokens": 200, "decode_ms": 120}))
+        self.assertFalse(server.decode_rate_counts({"decode_tok_s": 30.1, "output_tokens": 6, "decode_ms": 199.6}))
+
+    def test_real_replies_and_unknown_fields_count(self):
+        self.assertTrue(server.decode_rate_counts({"decode_tok_s": 46.3, "output_tokens": 174, "decode_ms": 3759.2}))
+        self.assertTrue(server.decode_rate_counts({"decode_tok_s": 150.0}))           # engine reports no counts
+
+    def test_num_handles_missing_values(self):
+        self.assertTrue(server.decode_rate_counts({"decode_tok_s": 80.0, "output_tokens": None, "engine_generated": 64, "decode_ms": 800}))
+
 if __name__ == "__main__":
     unittest.main()

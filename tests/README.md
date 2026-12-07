@@ -14,7 +14,7 @@ python3 -m unittest tests.test_engines -v                  # adapter suite only 
 | `test_miner_state.py` | 25 | miner state rules: process name from config (a differently named miner was read as running while frozen), `running` is not taken from one status answer, share delta and GPU work decide mining, anti-flapping memory per host |
 | `test_wallet.py` | 21 | wallet balance (pool + chain explorer) + fiat value: validation, atomic units to coins, the address goes to the pool only, each source fails on its own, last good value kept with its age, status never carries the address, apply_config seam |
 | `test_prom.py` | 27 | pure Prometheus helpers, `rates()`, `_finish()` |
-| `test_server_misc.py` | 15 | server.py helpers: port-range parsing, enabled engines, scan ports |
+| `test_server_misc.py` | 18 | server.py helpers: port-range parsing, enabled engines, scan ports |
 | `test_i18n_parity.py` | 4 | de/en key and placeholder parity |
 | `test_modes.py` | 17 | GPU mode switch (modes.py): commands only from the config (editable on the config page from the LAN only), lines split like a shell line but never run by one, unbalanced quotes and reserved ids refused, lossless form round trip, unload command (one mode + off), a status answer from before a switch is dropped, unknown host/option refused without running anything, one switch per host, failed switch reported, status parsing, public status without commands, ssh argv |
 | `test_health_alerts.py` | 24 | health.py rules (offline/degraded/stuck, window cut), alerts.py transitions/delivery, import_config alert keys |

@@ -569,6 +569,24 @@ def history_of(m):
     return res
 
 
+# A per-request decode rate is a speed only when enough tokens were written over enough time: a reply of one
+# token in 0.2 ms reads as 5000 tok/s (seen live on GLM/Maya, kept as the all-time peak). Requests below either
+# floor are left out of the peak; when an engine reports neither field, nothing is dropped.
+PEAK_MIN_TOKENS = 32
+PEAK_MIN_DECODE_MS = 250
+
+
+def decode_rate_counts(r):
+    """True when this request's decode_tok_s may count toward the decode peak."""
+    n_out = num(r.get("output_tokens"), None)
+    if n_out is None:
+        n_out = num(r.get("engine_generated"), None)
+    ms = num(r.get("decode_ms"), None)
+    if n_out is not None and n_out < PEAK_MIN_TOKENS:
+        return False
+    return not (ms is not None and ms < PEAK_MIN_DECODE_MS)
+
+
 def normalize(node, m, st, sav):
     e = m.get("engine") or {}
     live = m.get("live") or {}
@@ -602,7 +620,7 @@ def normalize(node, m, st, sav):
     pf_obs += [num(r.get("prefill_tok_s"), 0) for r in reqs]
     best_pf = max(pf_obs) or None
     dec_obs = [num(peak, 0), num(live.get("tok_s"), 0)] + [num(x, 0) for x in hist.get("tok_s") or []]
-    dec_obs += [num(r.get("decode_tok_s"), 0) for r in reqs]
+    dec_obs += [num(r.get("decode_tok_s"), 0) for r in reqs if decode_rate_counts(r)]
     peak = max(dec_obs) or None
     lt = st.get("last_timings") or {}
     cc = m.get("conversation_cache") or {}
