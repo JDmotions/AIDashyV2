@@ -551,5 +551,7 @@
   "mode.unload_title": "Stop the model and free the GPUs (e.g. to use the PC for something else)",
   "mode.unloading": "unloading …",
   "cfg.modes_off": "Unload command (optional)",
-  "mode.confirm_off": "{name}: unload the model and free the GPUs? Running requests are cut off."
+  "mode.confirm_off": "{name}: unload the model and free the GPUs? Running requests are cut off.",
+  "mode.node_busy": "Machine {host} is busy – requests are running. A switch would kill them.",
+  "mode.confirm_busy": "{name}: requests are running (long prompt?). Switch to \"{mode}\" anyway? Running requests are killed, the model's context is lost."
 }

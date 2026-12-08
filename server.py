@@ -2090,6 +2090,20 @@ def modes_cfg():
     if errs:
         log_error(f"modes config: {errs}")
     return clean
+def mode_target_busy(host):
+    """Any node of this machine with work in flight or queued: a mode switch would kill it.
+    Read from the collector's last snapshot (COLLECT_LOCK) - a long prompt keeps in_flight at 1 for its
+    whole read and answer, an idle machine has 0/0. Offline nodes never block: there is nothing to kill."""
+    with COLLECT_LOCK:
+        snap = COLLECT["data"] or {}
+    for n in snap.get("nodes") or []:
+        if n.get("host") != host or not n.get("online"):
+            continue
+        t = n.get("totals") or {}
+        if (num(t.get("in_flight"), 0) or 0) > 0 or (num(t.get("queued"), 0) or 0) > 0:
+            return True
+    return False
+
 
 
 # ---------------------------------------------------------------- Login (for the Cloudflare tunnel)
@@ -3057,10 +3071,18 @@ class H(BaseHTTPRequestHandler):
             host, mode = str(body.get("host", ""))[:120], str(body.get("mode", ""))[:40]
             if modes is None:
                 return self._json(503, {"ok": False, "error": self._tr(M("mode.unknown"))})
+            # A switch stops the machine's model: refuse while requests run (a long prompt keeps in_flight at 1),
+            # the client retries once with force after its own confirmation.
+            if not body.get("force") and mode_target_busy(host):
+                return self._json(409, {"ok": False, "error": self._tr(M("mode.node_busy", host=host)),
+                                        "modes": modes.status(modes_cfg(), ROOT, log_error), "busy_node": True})
+            if modes is None:
+                return self._json(503, {"ok": False, "error": self._tr(M("mode.unknown"))})
             ok, key = modes.switch(host, mode, modes_cfg(), ROOT, log_error)
             try:
                 with open(ROOT / "mode-actions.log", "a") as f:
                     f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {mode} {host} ok={ok} {key} from={self._client()}'
+                            f' force={bool(body.get("force"))}'
                             f'{" (Tunnel)" if self._via_tunnel() else ""}\n')
             except Exception:
                 pass

@@ -430,8 +430,12 @@ $("#modes").addEventListener("click",async e=>{const b=e.target.closest("button[
   const host=b.dataset.mhost, mode=b.dataset.mode, m=LAST.modes[host];
   if(!confirm(t(mode==="off"?"mode.confirm_off":"mode.confirm",{name:m.label,mode:b.textContent}))) return;
   LAST.modes[host]={...m,busy:mode}; render();
-  try{const r=await fetch("api/mode",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({host,mode})});
-    const d=await r.json(); if(d.modes) LAST.modes=d.modes; render(); if(!d.ok) alert(t("mode.failed",{err:d.error}));
+  const send=force=>fetch("api/mode",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(force?{host,mode,force:true}:{host,mode})}).then(r=>r.json().catch(()=>({})));
+  try{let d=await send(false);
+    // busy_node: on that machine requests are running (e.g. a long prompt) - switching would kill them
+    if(d.busy_node && confirm(t("mode.confirm_busy",{name:m.label,mode:b.textContent}))) d=await send(true);
+    if(d.modes) LAST.modes=d.modes; render(); if(!d.ok) alert(t("mode.failed",{err:d.error}));
   }catch(x){alert(t("mode.failed",{err:String(x)}));}
 });
 $("#nodes").addEventListener("click",e=>{const b=e.target.closest("button.sw[data-host]");if(b&&!b.disabled)minerToggle(b.dataset.host,b.dataset.action,b);});

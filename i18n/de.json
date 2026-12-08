@@ -551,5 +551,7 @@
   "mode.unload_title": "Modell beenden, GPUs freigeben (z. B. um den PC anders zu nutzen)",
   "mode.unloading": "entlädt …",
   "cfg.modes_off": "Entladen-Befehl (optional)",
-  "mode.confirm_off": "{name}: Modell entladen und die GPUs freigeben? Laufende Anfragen brechen ab."
+  "mode.confirm_off": "{name}: Modell entladen und die GPUs freigeben? Laufende Anfragen brechen ab.",
+  "mode.node_busy": "Rechner {host} ist beschäftigt – es laufen gerade Anfragen. Ein Umschalten würde sie abbrechen.",
+  "mode.confirm_busy": "{name}: es laufen gerade Anfragen (langer Prompt?). Trotzdem umschalten auf „{mode}“? Laufende Anfragen brechen ab, der Modellkontext geht verloren."
 }
