@@ -2768,11 +2768,9 @@ class H(BaseHTTPRequestHandler):
                 try:
                     store.clear_bench()
                     # samples und rollups löschen (alle Nodes)
-                    conn = store.connect()
-                    c = conn.cursor()
-                    c.execute("DELETE FROM samples")
-                    c.execute("DELETE FROM rollups")
-                    conn.commit()
+                    with store._db() as c:
+                        c.execute("DELETE FROM samples")
+                        c.execute("DELETE FROM rollups")
                     results.append({"what": "history", "ok": True})
                 except Exception as ex:
                     results.append({"what": "history", "ok": False, "error": str(ex)})
