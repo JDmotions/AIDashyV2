@@ -839,7 +839,9 @@ def _alive(srv):
     return port_open(srv["host"], srv["port"])
 
 
-PEAKS_FILE = ROOT / "peaks.json"
+# Next to this instance's config, like the history DB: two instances (8095, 8096) must not share one file,
+# or one rewrites the other's peaks from memory after a reset.
+PEAKS_FILE = CFG_PATH.parent / "peaks.json"
 try:
     PEAKS = json.loads(PEAKS_FILE.read_text())
 except Exception:
@@ -854,8 +856,11 @@ def remember_peaks(d):
     t = d["totals"]
     p = PEAKS.setdefault(f'{d["host"]}:{d.get("port")}|{d.get("model")}', {})
     changed = False
+    # After a reset (PEAKS["_reset_at"]) the engine's own peaks and request lists are older than the reset and
+    # carry no timestamp, so only what is measured live from then on counts.
+    after_reset = bool(PEAKS.get("_reset_at"))
     for k in ("peak_decode", "best_prefill"):
-        v = t.get(k)
+        v = (d.get("live_tok_s") if k == "peak_decode" else d.get("live_prefill")) if after_reset else t.get(k)
         if v and v > (p.get(k) or 0):
             p[k], p[k + "_at"], changed = v, time.time(), True
     t["peak_decode_all"] = p.get("peak_decode")
@@ -2732,13 +2737,7 @@ class H(BaseHTTPRequestHandler):
             for node_id in store.nodes():
                 hist[node_id] = store.rollup(node_id, HIST_RANGES["30d"], 500)
             # peaks
-            peaks_file = ROOT / "peaks.json"
-            peaks = {}
-            if peaks_file.exists():
-                try:
-                    peaks = json.loads(peaks_file.read_text())
-                except Exception:
-                    pass
+            peaks = dict(PEAKS)
             # config (ohne secrets)
             cfg = public_config()
             body = json.dumps({"ok": True, "history": hist, "peaks": peaks, "config": cfg}, indent=2).encode()
@@ -2752,49 +2751,44 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")]})
 
-    def _reset_all(self):
-        """POST /api/reset - setzt bestimmte Daten zurück. Body: {"what": ["history", "peaks", "config"]}."""
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
-        except Exception:
-            return self._json(400, {"ok": False, "errors": ["kein JSON"]})
-        what = body.get("what") or []
-        if not isinstance(what, list) or not what:
-            return self._json(400, {"ok": False, "errors": ["what muss eine Liste sein"]})
+    def _reset_all(self, body):
+        """POST /api/reset - body {"what": ["history", "peaks"]}. The body is the one do_POST already read
+        (reading rfile a second time blocks until the client gives up). history = samples, rollups, bench runs,
+        bench bests and suite results in one transaction of this instance's DB; peaks = the in-memory map and
+        its file, after which only live observations count. The config is never reset here."""
+        what = body.get("what") if isinstance(body, dict) else None
+        if not isinstance(what, list) or not what or not set(what) <= {"history", "peaks"}:
+            return self._json(400, {"ok": False, "errors": ['what: ["history"], ["peaks"] or both']})
         results = []
-        for item in what:
-            if item == "history":
-                try:
-                    store.clear_bench()
-                    # samples und rollups löschen (alle Nodes)
-                    with store._db() as c:
-                        c.execute("DELETE FROM samples")
-                        c.execute("DELETE FROM rollups")
-                    results.append({"what": "history", "ok": True})
-                except Exception as ex:
-                    results.append({"what": "history", "ok": False, "error": str(ex)})
-            elif item == "peaks":
-                try:
-                    peaks_file = ROOT / "peaks.json"
-                    if peaks_file.exists():
-                        peaks_file.write_text("{}")
-                    results.append({"what": "peaks", "ok": True})
-                except Exception as ex:
-                    results.append({"what": "peaks", "ok": False, "error": str(ex)})
-            elif item == "config":
-                try:
-                    # Config auf default.json zurücksetzen
-                    default_file = ROOT / "config.default.json"
-                    if default_file.exists():
-                        (ROOT / "config.json").write_text(default_file.read_text())
-                        CFG.clear(); CFG.update(json.loads(default_file.read_text()))
-                    results.append({"what": "config", "ok": True})
-                except Exception as ex:
-                    results.append({"what": "config", "ok": False, "error": str(ex)})
-            else:
-                results.append({"what": item, "ok": False, "error": "unbekannt"})
-        return self._json(200, {"ok": all(r["ok"] for r in results), "results": results})
+        if "history" in what:
+            try:
+                if store is None:
+                    raise RuntimeError("store.py missing")
+                n = {}
+                with store._db() as c:
+                    for tbl in ("samples", "rollups", "bench_runs", "bench_best", "suite_results"):
+                        n[tbl] = c.execute(f"DELETE FROM {tbl}").rowcount
+                with COLLECT_LOCK:
+                    COLLECT["at"] = 0
+                results.append({"what": "history", "ok": True, "deleted": n})
+            except Exception as ex:
+                log_error(f"reset history: {type(ex).__name__}: {ex}")
+                results.append({"what": "history", "ok": False, "error": f"{type(ex).__name__}: {ex}"})
+        if "peaks" in what:
+            try:
+                PEAKS.clear()
+                PEAKS["_reset_at"] = time.time()
+                PEAKS_FILE.write_text(json.dumps(PEAKS, indent=1))
+                with COLLECT_LOCK:
+                    COLLECT["at"] = 0
+                results.append({"what": "peaks", "ok": True})
+            except Exception as ex:
+                log_error(f"reset peaks: {type(ex).__name__}: {ex}")
+                results.append({"what": "peaks", "ok": False, "error": f"{type(ex).__name__}: {ex}"})
+        log_error(f"reset {what} from={self._client()}: " + json.dumps(results))
+        ok = all(r["ok"] for r in results)
+        return self._json(200 if ok else 500, {"ok": ok, "results": results,
+                                               "errors": [r["error"] for r in results if not r["ok"]]})
 
     # --- Login
     def _client(self):
@@ -3104,7 +3098,7 @@ class H(BaseHTTPRequestHandler):
             code, payload = suite_start(node, suite_flag(body.get("extended") or qp.get("extended")), qs, body)
             return self._json(code, payload)
         if p == "/api/reset":
-            return self._reset_all()
+            return self._reset_all(body)
         if p == "/api/bench/clear":
             # Deleting stored runs is a write, so it goes through the same guards as every other POST route:
             # host allow list, login, Origin. Node is optional - without one the whole bench namespace is

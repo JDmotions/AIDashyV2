@@ -314,7 +314,6 @@ $("#reset").onclick=()=>{
   dlg.innerHTML=`<form method="dialog"><h3>${t("cfg.reset_title")}</h3>
     <label><input type="checkbox" name="history" checked> ${t("cfg.reset_history_label")}</label><br>
     <label><input type="checkbox" name="peaks" checked> ${t("cfg.reset_peaks_label")}</label><br>
-    <label><input type="checkbox" name="config"> ${t("cfg.reset_config_label")}</label><br>
     <button value="cancel">${t("cfg.cancel")}</button>
     <button value="ok" class="primary">${t("cfg.reset")}</button></form>`;
   document.body.append(dlg);dlg.showModal();
