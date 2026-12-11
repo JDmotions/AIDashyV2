@@ -47,6 +47,8 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
   <button id="bLang">🌐</button>
   <button id="exp" data-i18n="cfg.export" data-i18n-title="cfg.export_title"></button>
   <button id="expS" data-i18n="cfg.export_s" data-i18n-title="cfg.export_s_title"></button>
+  <button id="expAll" data-i18n="cfg.export_all" data-i18n-title="cfg.export_all_title"></button>
+  <button id="reset" data-i18n="cfg.reset" data-i18n-title="cfg.reset_title"></button>
   <button id="imp" data-i18n="cfg.import" data-i18n-title="cfg.import_title"></button>
   <input type="file" id="impF" accept=".json,application/json" hidden>
   <button class="primary" id="save" data-i18n="cfg.save"></button>
@@ -299,6 +301,13 @@ async function dl(url){const r=await fetch(url,{cache:"no-store"});if(r.status==
   const name=(r.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/)?.[1]||"cluster-dashboard-config.json";
   const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());a.download=name;a.click();URL.revokeObjectURL(a.href);msg(t("cfg.exported",{name}),true);}
 $("#exp").onclick=()=>dl("api/config/export");$("#expS").onclick=()=>{if(confirm(t("cfg.confirm_secrets")))dl("api/config/export?secrets=1");};
+$("#expAll").onclick=()=>dl("api/export");
+async function load(){const r=await fetch("api/config");if(r.status===401){location.href="login";return;}const c=await r.json();fill(c);for(const tr of $("#machines").children)scan(tr);}
+$("#reset").onclick=async()=>{if(!confirm(t("cfg.confirm_reset")))return;
+  const what=[];if(confirm(t("cfg.reset_history")))what.push("history");if(confirm(t("cfg.reset_peaks")))what.push("peaks");if(confirm(t("cfg.reset_config")))what.push("config");
+  if(!what.length){msg(t("cfg.nothing_selected"),false);return;}
+  const r=await fetch("api/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({what})});
+  const d=await r.json();if(d.ok){msg(t("cfg.reset_done"),true);await load();}else msg(t("cfg.error",{e:(d.errors||[]).join(", ")}),false);};
 $("#imp").onclick=()=>$("#impF").click();
 $("#impF").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;
   let data;try{data=JSON.parse(await f.text());}catch{msg(t("cfg.bad_json"),false);return;}

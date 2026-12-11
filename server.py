@@ -2722,6 +2722,82 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _export_all(self, q):
+        """GET /api/export - exportiert alle Performance/History-Daten als JSON."""
+        if store is None:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg="store.py missing")]})
+        try:
+            # history (rollups für alle Nodes)
+            hist = {}
+            for node_id in store.nodes():
+                hist[node_id] = store.rollup(node_id, HIST_RANGES["30d"], 500)
+            # peaks
+            peaks_file = ROOT / "peaks.json"
+            peaks = {}
+            if peaks_file.exists():
+                try:
+                    peaks = json.loads(peaks_file.read_text())
+                except Exception:
+                    pass
+            # config (ohne secrets)
+            cfg = public_config()
+            body = json.dumps({"ok": True, "history": hist, "peaks": peaks, "config": cfg}, indent=2).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Disposition", f'attachment; filename="cluster-export-{time.strftime("%Y-%m-%d")}.json"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as ex:
+            return self._json(503, {"ok": False, "errors": [M("hist.storage_error", msg=f"{type(ex).__name__}: {ex}")]})
+
+    def _reset_all(self):
+        """POST /api/reset - setzt bestimmte Daten zurück. Body: {"what": ["history", "peaks", "config"]}."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
+        except Exception:
+            return self._json(400, {"ok": False, "errors": ["kein JSON"]})
+        what = body.get("what") or []
+        if not isinstance(what, list) or not what:
+            return self._json(400, {"ok": False, "errors": ["what muss eine Liste sein"]})
+        results = []
+        for item in what:
+            if item == "history":
+                try:
+                    store.clear_bench()
+                    # samples und rollups löschen (alle Nodes)
+                    conn = store.connect()
+                    c = conn.cursor()
+                    c.execute("DELETE FROM samples")
+                    c.execute("DELETE FROM rollups")
+                    conn.commit()
+                    results.append({"what": "history", "ok": True})
+                except Exception as ex:
+                    results.append({"what": "history", "ok": False, "error": str(ex)})
+            elif item == "peaks":
+                try:
+                    peaks_file = ROOT / "peaks.json"
+                    if peaks_file.exists():
+                        peaks_file.write_text("{}")
+                    results.append({"what": "peaks", "ok": True})
+                except Exception as ex:
+                    results.append({"what": "peaks", "ok": False, "error": str(ex)})
+            elif item == "config":
+                try:
+                    # Config auf default.json zurücksetzen
+                    default_file = ROOT / "config.default.json"
+                    if default_file.exists():
+                        (ROOT / "config.json").write_text(default_file.read_text())
+                        CFG.clear(); CFG.update(json.loads(default_file.read_text()))
+                    results.append({"what": "config", "ok": True})
+                except Exception as ex:
+                    results.append({"what": "config", "ok": False, "error": str(ex)})
+            else:
+                results.append({"what": item, "ok": False, "error": "unbekannt"})
+        return self._json(200, {"ok": all(r["ok"] for r in results), "results": results})
+
     # --- Login
     def _client(self):
         return self.headers.get("Cf-Connecting-IP") or self.client_address[0]
@@ -2894,6 +2970,8 @@ class H(BaseHTTPRequestHandler):
             return self._bench_history(q)
         if p == "/api/bench/export":
             return self._bench_export(q)
+        if p == "/api/export":
+            return self._export_all(q)
         # B3 (read-only): rule-based insights from stored history. Guarded so a broken insights.py
         # cannot break the request path; insights.py writes nothing and fires nothing.
         if p == "/api/insights":
@@ -3027,6 +3105,8 @@ class H(BaseHTTPRequestHandler):
             node = str((body.get("node") or qp.get("node") or "").strip())[:120]
             code, payload = suite_start(node, suite_flag(body.get("extended") or qp.get("extended")), qs, body)
             return self._json(code, payload)
+        if p == "/api/reset":
+            return self._reset_all()
         if p == "/api/bench/clear":
             # Deleting stored runs is a write, so it goes through the same guards as every other POST route:
             # host allow list, login, Origin. Node is optional - without one the whole bench namespace is
